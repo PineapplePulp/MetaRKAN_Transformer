@@ -1,0 +1,7 @@
+__pycache__/
+*.out
+*.err
+meta_learners/
+*.sh
+wandb/
+gpt2*

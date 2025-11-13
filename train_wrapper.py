@@ -1,6 +1,6 @@
 from transformers import TrainingArguments, Trainer, AutoModel, EarlyStoppingCallback, TrainerCallback, DataCollatorForLanguageModeling
 import safetensors.torch
-from models.gpt2_rMetaKAN import GPT2LMHeadModelWithMetaRKAN, swap_meta_state_dict
+from models.gpt2_rMetaKAN import GPT2LMHeadModelWithMetaRKAN, swap_meta_state_dict, get_pnorm, load_meta_learners
 from transformers import GPT2LMHeadModel, GPT2Config
 from transformers import GPT2Tokenizer
 from datasets import load_dataset
@@ -8,9 +8,50 @@ import argparse
 from utils import strip_state_dict_prefix, add_prefix_to_state_dict
 import torch
 import torch.nn.functional as F
+import torch.nn as nn
 from dataclasses import dataclass, field
 import time
 import sys
+
+class GradNormTrainer(Trainer):
+    def training_step(self, model, inputs, num_items_in_batch) -> torch.Tensor:
+        """
+        1) do the normal forward+backward (but *not* optimizer.step/zero_grad)
+        2) grab all of the .grad’s off of model.parameters()
+        3) compute norms
+        4) call self.log(...) so that Trainer will tensorboard/wandb/log them
+        5) return the loss (Trainer will still do optimizer.step & zero_grad & logging on its own schedule)
+        """
+        # 1) do forward + backward
+        loss = super().training_step(model, inputs, num_items_in_batch)
+
+        # 2) collect all gradients
+        grads = [p.grad.detach() for p in model.parameters() if p.grad is not None]
+        if len(grads) == 0:
+            # maybe nothing to do
+            return loss
+
+        # 3) compute the total norm
+        total_norm = torch.norm(torch.stack([g.norm(2) for g in grads])).cpu().item()
+
+        # 4) log it
+        #   on_step=True means it will appear in the step-wise logs
+        #   on_epoch=False so it won’t be averaged into epoch logs
+
+        # 5) (optionally) also log *per-parameter* norms
+        for name, p in model.named_parameters():
+            if p.grad is not None:
+                gn = p.grad.detach().norm(2).cpu().item()
+                # prefixing with grad_norm/ per-param
+                print(f"grad_norm/{name}", gn)
+
+        return loss
+    
+    
+    def log(self, logs, start_time=None):
+        super().log(logs, start_time)
+        sys.stdout.flush()
+        sys.stderr.flush()
 
 
 class FlushTrainer(Trainer):
@@ -32,6 +73,7 @@ class TrainerWrapper:
     def add_arguments(self, parser):
         parser.add_argument("--model_name", type=str, default="facebook/nllb-200-distilled-600M", help="Model name")
         parser.add_argument("--checkpoint_path", type=str, default="./", help="The path to the checkpoint")
+        parser.add_argument("--meta_learner_path", type=str, default=None, help="The path to the pretrained meta-learners")
         parser.add_argument("--output_dir", type=str, default="./results", help="Output directory")
         parser.add_argument("--logging_dir", type=str, default="./logs", help="Logging directory")
         parser.add_argument("--use_kan", action="store_true")
@@ -75,6 +117,7 @@ class TrainerWrapper:
         parser.add_argument("--insert_different_weights", action="store_true")
         parser.add_argument("--bias", action="store_true")
         parser.add_argument("--v_proj", action="store_true")
+        parser.add_argument("--hidden_dim", type=int, default=32)
     
     def freeze_modules(self, module, args, parent_name=""):
         for name, child in module.named_children():
@@ -124,12 +167,14 @@ class TrainerWrapper:
         if args.use_kan:
             config = GPT2Config()
             self.model = GPT2LMHeadModelWithMetaRKAN(config)
+            load_meta_learners(self.model, args)
             checkpoint_state_dict = swap_meta_state_dict(strip_state_dict_prefix(pretrained_model.state_dict()), strip_state_dict_prefix(self.model.state_dict()), args)
             missing_keys, unexpected_keys = self.model.load_state_dict(add_prefix_to_state_dict(checkpoint_state_dict), strict=False)
             if missing_keys: print("Missing keys:", missing_keys)
             if unexpected_keys: print("Unexpected keys:", unexpected_keys)
         else:
             self.model = pretrained_model
+        # self.register_grad_divisors(self.model, args)
         print(self.model, flush=True)
     
     def load_dataset(self, args):
@@ -233,6 +278,14 @@ class TrainerWrapper:
             compute_metrics=compute_metrics,
             callbacks=trainer_callbacks
         )
+    
+    def check_metalearner_params(self):
+        print("Logging L2 sums of meta-learner weights")
+        for i in range(len(self.model.transformer.h)):
+            c_proj_ml = self.model.transformer.h[i].mlp.c_proj.meta_learner
+            c_fc_ml = self.model.transformer.h[i].mlp.c_fc.meta_learner
+            print(f"h[{i}].mlp.c_proj: {get_pnorm(c_proj_ml, 'weight')}")
+            print(f"h[{i}].mlp.c_fc: {get_pnorm(c_fc_ml, 'weight')}")
 
     def train(self):
         self.trainer.train(resume_from_checkpoint=self.resume_from_checkpoint)

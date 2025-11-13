@@ -6,6 +6,8 @@ from .kernels.rational_func_m4_n3_flash import RationalTriton_m4_n3
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.models.gpt2.modeling_gpt2 import GPT2Model, GPT2Block, GPT2MLP, GPT2LMHeadModel, GPT2PreTrainedModel, GPT2Attention
 from transformers.activations import ACT2FN
+from .meta_learner import MetaLearner
+import os
 
 class MetaRationalLinearDense(torch.nn.Module):
     def __init__(
@@ -31,6 +33,9 @@ class MetaRationalLinearDense(torch.nn.Module):
         self.z = torch.nn.Parameter(
             torch.empty(in_features*out_features, 1)
         ) 
+        self.z = torch.nn.Parameter(
+            torch.empty(in_features*out_features, 1)
+        ) 
 
         self.is_bias = bias
         if self.is_bias:
@@ -38,7 +43,8 @@ class MetaRationalLinearDense(torch.nn.Module):
                 torch.zeros(self.out_features)
             )
         
-        self.indices = torch.arange(self.params).view(self.out_features, self.in_features)
+        # self.indices = torch.arange(self.params).view(self.out_features, self.in_features)
+        self.register_buffer("indices", torch.arange(self.params).view(self.out_features, self.in_features), persistent=False)
         self.custom_xavier_normal(self.z, self.in_features, self.out_features, gain=0.5) # changed to initialize all of z
 
         self.n = n
@@ -56,12 +62,12 @@ class MetaRationalLinearDense(torch.nn.Module):
     def custom_xavier_normal(self, tensor, fan_in, fan_out, gain=1):
         std = gain*math.sqrt(2.0 / (fan_in + fan_out))
         with torch.no_grad():
-            return tensor.normal_(0, std).to('cuda')
+            return tensor.normal_(0, std)
         
     def custom_xavier_uniform(self, tensor, fan_in, fan_out, gain=1):
         a = gain*math.sqrt(6.0 / (fan_in + fan_out))
         with torch.no_grad():
-            return tensor.uniform_(-a, a).to('cuda')
+            return tensor.uniform_(-a, a)
     
     def forward(self, x):
         coefficients = self.meta_learner(self.z)
@@ -80,7 +86,7 @@ class MetaRationalLinearDense(torch.nn.Module):
 
 class GPT2MetaRKAN(GPT2MLP):
     def __init__(self, intermediate_size, config):
-        nn.Module.__init__(self)
+        super().__init__(intermediate_size, config)
         embed_dim = config.hidden_size
         self.c_fc = MetaRationalLinearDense(intermediate_size, embed_dim)
         self.c_proj = MetaRationalLinearDense(config.hidden_size, intermediate_size)
@@ -90,7 +96,7 @@ class GPT2MetaRKAN(GPT2MLP):
 
 class GPT2BlockWithMetaRKAN(GPT2Block):
     def __init__(self, config, layer_idx=None):
-        super(GPT2Block, self).__init__()
+        super().__init__(config, layer_idx)
         hidden_size = config.hidden_size
         inner_dim = config.n_inner if config.n_inner is not None else 4 * hidden_size
 
@@ -106,7 +112,7 @@ class GPT2BlockWithMetaRKAN(GPT2Block):
 
 class GPT2ModelWithMetaRKAN(GPT2Model):
     def __init__(self, config):
-        GPT2PreTrainedModel.__init__(self, config)
+        super().__init__(config)
 
         self.embed_dim = config.hidden_size
 
@@ -129,7 +135,7 @@ class GPT2ModelWithMetaRKAN(GPT2Model):
 
 class GPT2LMHeadModelWithMetaRKAN(GPT2LMHeadModel):
     def __init__(self, config):
-        super(GPT2LMHeadModel, self).__init__(config)
+        super().__init__(config)
         self.transformer = GPT2ModelWithMetaRKAN(config)
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
 
@@ -152,15 +158,30 @@ def swap_meta_state_dict(state_dict, new_model_state_dict, args):
                 if 'weight' in key:
                     key = key.replace('.weight', '')
                     new_model_state_dict[key + '.z'] = state_dict[key + '.weight'].transpose(0,1).flatten().contiguous()[:, None]
-                    new_model_key = key + '.meta_learner.0.weight'
-                    new_weight = torch.zeros_like(new_model_state_dict[new_model_key])
-                    torch.nn.init.xavier_normal_(new_weight, gain=1)
-                    new_weight[0] = abs(new_weight[0])
-                    new_weight[1] = -abs(new_weight[1])
-                    new_model_state_dict[new_model_key] = new_weight
-                    new_model_key = key + '.meta_learner.2.weight'
-                    new_model_state_dict[new_model_key] = torch.zeros_like(new_model_state_dict[new_model_key])
-                    new_model_state_dict[new_model_key][1][0] = 1/abs(new_weight[0])
-                    new_model_state_dict[new_model_key][1][1] = -1/abs(new_weight[1])
-
+                    if args.meta_learner_path == None:
+                        new_model_key = key + '.meta_learner.0.weight'
+                        new_weight = torch.zeros_like(new_model_state_dict[new_model_key])
+                        torch.nn.init.xavier_normal_(new_weight, gain=1)
+                        new_weight[0] = abs(new_weight[0])
+                        new_weight[1] = -abs(new_weight[1])
+                        new_model_state_dict[new_model_key] = new_weight
+                        new_model_key = key + '.meta_learner.2.weight'
+                        new_model_state_dict[new_model_key] = torch.zeros_like(new_model_state_dict[new_model_key])
+                        new_model_state_dict[new_model_key][1][0] = 1/abs(new_weight[0])
+                        new_model_state_dict[new_model_key][1][1] = -1/abs(new_weight[1])
     return new_model_state_dict
+
+
+def load_meta_learners(model, args):
+    if os.path.isdir(args.meta_learner_path):
+        for i in range(len(model.transformer.h)):
+            model.transformer.h[i].mlp.c_proj.meta_learner = torch.load(os.path.join(args.meta_learner_path, f"transformer.h.{i}.mlp.c_proj.weight.META_LEARNER.pt"), weights_only=False)
+            model.transformer.h[i].mlp.c_fc.meta_learner = torch.load(os.path.join(args.meta_learner_path, f"transformer.h.{i}.mlp.c_fc.weight.META_LEARNER.pt"), weights_only=False)
+    else:
+        for i in range(len(model.transformer.h)):
+            model.transformer.h[i].mlp.c_proj.meta_learner = torch.load(args.meta_learner_path, weights_only=False)
+            model.transformer.h[i].mlp.c_fc.meta_learner = torch.load(args.meta_learner_path, weights_only=False)
+        
+
+def get_pnorm(module, name_substr):
+    return sum(p.data.norm().item() for n,p in module.named_parameters() if name_substr in n) 
