@@ -22,24 +22,15 @@ print("Printing arguments", flush=True)
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--save_path", type=str, default="")
-parser.add_argument("--gate_coeff", type=float, default=None)
+parser.add_argument("--gate_coeff", type=float, default=0.1)
 subparsers = parser.add_subparsers(help="subcommand help")
 parser_manual = subparsers.add_parser("manual", help="Sets meta-learners to be the identity function on output[1], zero otherwise")
 parser_train = subparsers.add_parser("train", help="Trains the meta-learner to be the identity function  on output[1], zero otherwise, using GPT2 weights to build a training set")
-parser_train.add_argument("--use_dist", type=str, default="uniform") # either uniform, normal, or none
-
-# if use_dist = uniform
-parser_train.add_argument("--min", type=float, default=-1.0)
-parser_train.add_argument("--max", type=float, default=1.0)
-
-# if use_dist = normal
-parser_train.add_argument("--mean", type=float, default=0.0)
-parser_train.add_argument("--std", type=float, default=1.0)
 
 # training args
 parser_train.add_argument("--batch_size", type=int, default=128)
 parser_train.add_argument("--dataset_size", type=int, default=4096)
-parser_train.add_argument("--epochs", type=int, default=20)
+parser_train.add_argument("--epochs", type=int, default=32)
 
 args = parser.parse_args(sys.argv[1:])
 
@@ -51,7 +42,7 @@ if mode == 1:
     source_model = GPT2LMHeadModel.from_pretrained('gpt2')
     print("Weights from GPT2 that were loaded:", flush=True)
     for n, p in source_model.named_parameters():
-        if n.find("mlp.c_fc.weight", 16) != -1 or n.find("mlp.c_proj.weight", 16) != -1:
+        if n.find("mlp.c_fc.weight") != -1 or n.find("mlp.c_proj.weight") != -1:
             source_weights[n] = p.flatten()
             print(n, flush=True)
     
@@ -62,20 +53,7 @@ if mode == 1:
         model = MetaLearner(gate_coeff=args.gate_coeff).to(device)
         x = None
         source_weight = source_weights[key]
-        if args.use_dist == "none":
-            print(f"{key} meta-learner will be trained on an empirical distribution", flush=True)
-            x = sample(source_weight.tolist(), args.dataset_size)
-        elif args.use_dist == "uniform":
-            upper, lower = torch.max(source_weight), torch.min(source_weight)
-            diff, midpt = upper - lower, (upper + lower)/2
-            print(f"{key} meta-learner will be trained on uniform distribution with upper bound {upper} and lower bound {lower}", flush=True)
-            x = torch.rand(args.dataset_size) * diff - midpt
-        elif args.use_dist == "normal":
-            std, mean = torch.std_mean(source_weight)
-            print(f"{key} meta-learner will be trained on normal distribution with std {std} and mean {mean}", flush=True)
-            x = torch.normal(mean=mean.item(), std=std.item(), size=(args.dataset_size,))
-        else:
-            raise Exception("Invalid distribution selected")
+        x = sample(source_weight.tolist(), args.dataset_size)
         y = torch.zeros(args.dataset_size, model.k)
         x = torch.tensor(x).to(device)
         y[:,1] = x
@@ -136,6 +114,6 @@ elif mode == 0:
     #     torch.save(model, f"{args.save_path}/{proj_key}.META_LEARNER.pt")
     #     torch.save(model, f"{args.save_path}/{fc_key}.META_LEARNER.pt")
 else:
-    raise Exception("Not implemented yet")
+    raise Exception("Mode not implemented yet")
 
 print("Done", flush=True)

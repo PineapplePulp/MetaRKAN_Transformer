@@ -5,3 +5,4 @@ meta_learners/
 *.sh
 wandb/
 gpt2*
+*.log

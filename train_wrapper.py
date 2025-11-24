@@ -12,6 +12,7 @@ import torch.nn as nn
 from dataclasses import dataclass, field
 import time
 import sys
+import time, datetime
 
 class GradNormTrainer(Trainer):
     def training_step(self, model, inputs, num_items_in_batch) -> torch.Tensor:
@@ -61,8 +62,65 @@ class FlushTrainer(Trainer):
         sys.stderr.flush()
 
 
+@dataclass
+class StepTimerState:
+    last_step_end: float = field(default_factory=time.time)
+    load_ema: float = 0.0
+    comp_ema: float = 0.0
+    tok_ema: float = 0.0
+    alpha: float = 0.05  # EMA smoothing
+
+class StepTimerCallback(TrainerCallback):
+    def __init__(self, count_tokens: bool = True, print_every: int = 50):
+        self.state = StepTimerState()
+        self.count_tokens = count_tokens
+        self.print_every = print_every
+        self._load_start = None
+        self._step_begin_time = None
+        self._pending_token_count = 0
+
+    def on_step_begin(self, args, state, control, **kwargs):
+        now = time.time()
+        # load time since previous step end
+        load_t = now - self.state.last_step_end
+        self.state.load_ema = (1 - self.state.alpha) * self.state.load_ema + self.state.alpha * load_t
+        self._step_begin_time = now
+
+        # (optional) tokens in current batch
+        if self.count_tokens and "inputs" in kwargs:
+            batch = kwargs["inputs"]
+            if isinstance(batch, dict) and "input_ids" in batch:
+                ids = batch["input_ids"]
+                # works for padded fixed-length; for packed/variable, sum per row length if available
+                try:
+                    self._pending_token_count = ids.numel()
+                except Exception:
+                    self._pending_token_count = 0
+
+    def on_step_end(self, args, state, control, **kwargs):
+        now = time.time()
+        comp_t = now - (self._step_begin_time or now)
+        self.state.comp_ema = (1 - self.state.alpha) * self.state.comp_ema + self.state.alpha * comp_t
+        self.state.last_step_end = now
+
+        if self._pending_token_count:
+            tok_per_s = self._pending_token_count / comp_t if comp_t > 0 else 0.0
+            self.state.tok_ema = (1 - self.state.alpha) * self.state.tok_ema + self.state.alpha * tok_per_s
+
+        if state.global_step % self.print_every == 0 and state.global_step > 0:
+            print(
+                f"[step {state.global_step}] "
+                f"load_ema={self.state.load_ema:.3f}s  "
+                f"compute_ema={self.state.comp_ema:.3f}s  "
+                f"ratio(load/compute)={self.state.load_ema / max(self.state.comp_ema,1e-6):.2f}  "
+                f"tok/s(EMA)={self.state.tok_ema:.0f} "
+                f"AT {datetime.datetime.now()}", flush=True
+            )
+
+
 class TrainerWrapper:
-    def __init__(self, args):
+    def __init__(self, args, times):
+        self.times = times
         torch.manual_seed(seed=args.seed)
         self.resume_from_checkpoint = args.resume_from_checkpoint
         self.load_model(args)
@@ -84,6 +142,7 @@ class TrainerWrapper:
         parser.add_argument("--max_seq_length", type=int, default=512)
         parser.add_argument("--weight_decay", type=float, default=0.01, help="Weight decay")
 
+        parser.add_argument("--max_grad_norm", type=float, default=1.)
         parser.add_argument("--num_train_epochs", type=int, default=3, help="Number of training epochs")
         parser.add_argument("--logging_steps", type=int, default=10, help="Logging steps")
         parser.add_argument("--save_strategy", type=str, default="epoch", help="Save strategy")
@@ -137,6 +196,8 @@ class TrainerWrapper:
     
     
     def insert_weights(self, args):
+        print("BEFORE WEIGHT INSERTION:", datetime.datetime.now(), flush=True)
+        self.times["before_weights"] = time.time()
         if 'safetensor' in args.checkpoint_path:
             checkpoint_state_dict = safetensors.torch.load_file(args.checkpoint_path, device='cuda' if torch.cuda.is_available() else 'cpu')
         elif '.' not in args.checkpoint_path:
@@ -160,9 +221,13 @@ class TrainerWrapper:
 
         if args.cluster_size > 1:
             cluster_rational_linear(self.model, args.cluster_size)
+        print("AFTER WEIGHT INSERTION:", datetime.datetime.now(), flush=True)
+        self.times["after_weights"] = time.time()
        
 
     def load_model(self, args):
+        print("BEFORE MODEL LOAD:", datetime.datetime.now(), flush=True)
+        self.times["before_model"] = time.time()
         pretrained_model = GPT2LMHeadModel.from_pretrained('gpt2')
         if args.use_kan:
             config = GPT2Config()
@@ -170,14 +235,20 @@ class TrainerWrapper:
             load_meta_learners(self.model, args)
             checkpoint_state_dict = swap_meta_state_dict(strip_state_dict_prefix(pretrained_model.state_dict()), strip_state_dict_prefix(self.model.state_dict()), args)
             missing_keys, unexpected_keys = self.model.load_state_dict(add_prefix_to_state_dict(checkpoint_state_dict), strict=False)
+            print("Checking metalearner params after loading state dict")
+            self.check_metalearner_params()
             if missing_keys: print("Missing keys:", missing_keys)
             if unexpected_keys: print("Unexpected keys:", unexpected_keys)
         else:
             self.model = pretrained_model
         # self.register_grad_divisors(self.model, args)
         print(self.model, flush=True)
+        print("AFTER MODEL LOAD:", datetime.datetime.now(), flush=True)
+        self.times["after_model"] = time.time()
     
     def load_dataset(self, args):
+        print("BEFORE DATASET LOAD:", datetime.datetime.now(), flush=True)
+        self.times["before_data"] = time.time()
         train_dataset = load_dataset(args.train_set, args.train_subset, split="train")
         validation_dataset = load_dataset(args.train_set, args.train_subset, split="validation[:1000]")
         test_dataset = load_dataset(args.train_set, args.train_subset, split="test")
@@ -200,9 +271,13 @@ class TrainerWrapper:
         self.test_dataset = tokenized_eval
 
         self.datacollator = DataCollatorForLanguageModeling(tokenizer=self.tokenizer, mlm=False)
+        print("AFTER DATASET LOAD:", datetime.datetime.now(), flush=True)
+        self.times["after_data"] = time.time()
 
     
     def initialize_trainer(self, args):
+        print("BEFORE TRAINER INITIALIZATION:", datetime.datetime.now(), flush=True)
+        self.times["before_trainer"] = time.time()
         def compute_metrics(eval_pred):
                 logits, labels = eval_pred.predictions, eval_pred.label_ids
 
@@ -251,6 +326,7 @@ class TrainerWrapper:
             weight_decay=args.weight_decay,
             eval_steps=args.eval_steps,
             save_only_model=True,
+            max_grad_norm=args.max_grad_norm,
             num_train_epochs=args.num_train_epochs,
             save_strategy=args.save_strategy,
             save_steps=args.save_steps,
@@ -265,7 +341,7 @@ class TrainerWrapper:
         )
 
         trainer_callbacks=[temperatureSchedulerCallback()] if args.custom_module == "sampled_linear" else []
-        # trainer_callbacks.append(StepTimerCallback())
+        trainer_callbacks.append(StepTimerCallback(count_tokens=True, print_every=100))
 
         # Initialize the trainer
         self.trainer = FlushTrainer(
@@ -278,6 +354,9 @@ class TrainerWrapper:
             compute_metrics=compute_metrics,
             callbacks=trainer_callbacks
         )
+        
+        print("AFTER TRAINER INITIALIZATION:", datetime.datetime.now(), flush=True)
+        self.times["after_trainer"] = time.time()
     
     def check_metalearner_params(self):
         print("Logging L2 sums of meta-learner weights")
@@ -288,7 +367,11 @@ class TrainerWrapper:
             print(f"h[{i}].mlp.c_fc: {get_pnorm(c_fc_ml, 'weight')}")
 
     def train(self):
+        print("CALLING TRAINER.TRAIN():", datetime.datetime.now(), flush=True)
+        self.times["train_start"] = time.time()
         self.trainer.train(resume_from_checkpoint=self.resume_from_checkpoint)
+        print("TRAINER.TRAIN() DONE:", datetime.datetime.now(), flush=True)
+        self.times["train_finish"] = time.time()
 
     def evaluate(self):
         results = self.trainer.evaluate()
