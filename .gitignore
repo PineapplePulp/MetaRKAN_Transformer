@@ -4,5 +4,5 @@ __pycache__/
 meta_learners/
 *.sh
 wandb/
-gpt2*
 *.log
+gpt2*

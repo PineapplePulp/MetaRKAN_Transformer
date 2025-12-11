@@ -85,17 +85,17 @@ class MetaRationalLinearDense(torch.nn.Module):
 
 
 class GPT2MetaRKAN(GPT2MLP):
-    def __init__(self, intermediate_size, config):
+    def __init__(self, intermediate_size, config, args):
         super().__init__(intermediate_size, config)
         embed_dim = config.hidden_size
-        self.c_fc = MetaRationalLinearDense(intermediate_size, embed_dim)
-        self.c_proj = MetaRationalLinearDense(config.hidden_size, intermediate_size)
+        self.c_fc = MetaRationalLinearDense(intermediate_size, embed_dim, m=int(args.numerator_degree), n=int(args.denominator_degree))
+        self.c_proj = MetaRationalLinearDense(config.hidden_size, intermediate_size, m=int(args.numerator_degree), n=int(args.denominator_degree))
         self.act = ACT2FN[config.activation_function]
         self.dropout = nn.Dropout(config.resid_pdrop)
 
 
 class GPT2BlockWithMetaRKAN(GPT2Block):
-    def __init__(self, config, layer_idx=None):
+    def __init__(self, config, args, layer_idx=None):
         super().__init__(config, layer_idx)
         hidden_size = config.hidden_size
         inner_dim = config.n_inner if config.n_inner is not None else 4 * hidden_size
@@ -108,10 +108,10 @@ class GPT2BlockWithMetaRKAN(GPT2Block):
             self.crossattention = GPT2Attention(config=config, is_cross_attention=True, layer_idx=layer_idx)
             self.ln_cross_attn = nn.LayerNorm(hidden_size, eps=config.layer_norm_epsilon)
 
-        self.mlp = GPT2MetaRKAN(inner_dim, config)
+        self.mlp = GPT2MetaRKAN(inner_dim, config, args)
 
 class GPT2ModelWithMetaRKAN(GPT2Model):
-    def __init__(self, config):
+    def __init__(self, config, args):
         super().__init__(config)
 
         self.embed_dim = config.hidden_size
@@ -120,7 +120,7 @@ class GPT2ModelWithMetaRKAN(GPT2Model):
         self.wpe = nn.Embedding(config.max_position_embeddings, self.embed_dim)
 
         self.drop = nn.Dropout(config.embd_pdrop)
-        self.h = nn.ModuleList([GPT2BlockWithMetaRKAN(config, layer_idx=i) for i in range(config.num_hidden_layers)])
+        self.h = nn.ModuleList([GPT2BlockWithMetaRKAN(config, args, layer_idx=i) for i in range(config.num_hidden_layers)])
         self.ln_f = nn.LayerNorm(self.embed_dim, eps=config.layer_norm_epsilon)
 
         # Model parallel
@@ -134,9 +134,9 @@ class GPT2ModelWithMetaRKAN(GPT2Model):
 
 
 class GPT2LMHeadModelWithMetaRKAN(GPT2LMHeadModel):
-    def __init__(self, config):
+    def __init__(self, config, args):
         super().__init__(config)
-        self.transformer = GPT2ModelWithMetaRKAN(config)
+        self.transformer = GPT2ModelWithMetaRKAN(config, args)
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
 
         # Model parallel

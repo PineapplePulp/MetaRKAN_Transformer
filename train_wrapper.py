@@ -1,6 +1,7 @@
 from transformers import TrainingArguments, Trainer, AutoModel, EarlyStoppingCallback, TrainerCallback, DataCollatorForLanguageModeling
 import safetensors.torch
 from models.gpt2_rMetaKAN import GPT2LMHeadModelWithMetaRKAN, swap_meta_state_dict, get_pnorm, load_meta_learners
+from models.gpt2_rRational import GPT2LMHeadModelWithReducedRat, swap_reduced_state_dict, initialize_reducedrat_layers
 from transformers import GPT2LMHeadModel, GPT2Config
 from transformers import GPT2Tokenizer
 from datasets import load_dataset
@@ -13,6 +14,9 @@ from dataclasses import dataclass, field
 import time
 import sys
 import time, datetime
+import os, json
+
+# STOP_REQUESTED = False
 
 class GradNormTrainer(Trainer):
     def training_step(self, model, inputs, num_items_in_batch) -> torch.Tensor:
@@ -116,13 +120,24 @@ class StepTimerCallback(TrainerCallback):
                 f"tok/s(EMA)={self.state.tok_ema:.0f} "
                 f"AT {datetime.datetime.now()}", flush=True
             )
+        
+        # from  trainer_wrapper import STOP_REQUESTED
+        # if STOP_REQUESTED:
+        #     print(f"[STOP_REQUESTED] Received stop request at step {state.global_step}, saving and stopping.", flush=True)
+        
+        #     STOP_REQUESTED = False
+        
+        #     control.should_save=True
+        #     control.should_training_stop=True
 
+        # return control
 
 class TrainerWrapper:
     def __init__(self, args, times):
         self.times = times
         torch.manual_seed(seed=args.seed)
         self.resume_from_checkpoint = args.resume_from_checkpoint
+        self.checkpoint_path = args.checkpoint_path
         self.load_model(args)
         self.load_dataset(args)
         self.initialize_trainer(args)
@@ -130,11 +145,12 @@ class TrainerWrapper:
     @classmethod
     def add_arguments(self, parser):
         parser.add_argument("--model_name", type=str, default="facebook/nllb-200-distilled-600M", help="Model name")
-        parser.add_argument("--checkpoint_path", type=str, default="./", help="The path to the checkpoint")
+        parser.add_argument("--checkpoint_path", type=str, default=None, help="The path to the checkpoint")
         parser.add_argument("--meta_learner_path", type=str, default=None, help="The path to the pretrained meta-learners")
+        parser.add_argument("--swap_from_path", type=str, default=None)
         parser.add_argument("--output_dir", type=str, default="./results", help="Output directory")
         parser.add_argument("--logging_dir", type=str, default="./logs", help="Logging directory")
-        parser.add_argument("--use_kan", action="store_true")
+        parser.add_argument("--layer_type", type=str, default="mlp", choices=["mlp", "kan", "reduced"])
         
         parser.add_argument("--learning_rate", type=float, default=5e-5, help="Learning rate")
         parser.add_argument("--per_device_train_batch_size", type=int, default=1, help="Batch size")
@@ -154,6 +170,7 @@ class TrainerWrapper:
         parser.add_argument("--logging_strategy", type=str, default="epoch", help="Loggingn strategy")
         parser.add_argument("--resume_from_checkpoint", action="store_true", help="Resume from checkpoint")
         parser.add_argument("--metric_for_best_model", type=str, default="loss", help="Metric for best model")
+        parser.add_argument("--eval_on_start", action="store_true")
 
         parser.add_argument("--train_set", type=str, default="iwslt2017", help="Training dataset")
         parser.add_argument("--train_subset", type=str, default="iwslt2017-en-de", help="Validation dataset")
@@ -177,6 +194,12 @@ class TrainerWrapper:
         parser.add_argument("--bias", action="store_true")
         parser.add_argument("--v_proj", action="store_true")
         parser.add_argument("--hidden_dim", type=int, default=32)
+        
+        parser.add_argument("--use_pretrained", action="store_true")
+        parser.add_argument("--n_layer", type=int, default=12)
+        parser.add_argument("--n_embd", type=int, default=768)
+        parser.add_argument("--n_head", type=int, default=12)
+        parser.add_argument("--n_inner", type=int, default=4*768)
     
     def freeze_modules(self, module, args, parent_name=""):
         for name, child in module.named_children():
@@ -223,24 +246,121 @@ class TrainerWrapper:
             cluster_rational_linear(self.model, args.cluster_size)
         print("AFTER WEIGHT INSERTION:", datetime.datetime.now(), flush=True)
         self.times["after_weights"] = time.time()
-       
+        
+
+    def build_config_and_checkpoint(self, args):
+        if args.use_pretrained:
+            print("LOADING WEIGHTS FROM GPT2LMHeadModel.from_pretrained('gpt2')")
+            pretrained_model = GPT2LMHeadModel.from_pretrained("gpt2")
+            config = pretrained_model.config
+            checkpoint_state_dict = strip_state_dict_prefix(pretrained_model.state_dict())
+            source = "pretrained"
+        elif args.swap_from_path is not None:
+            print(f"SWAPPING STATE_DICT FROM {args.swap_from_path}")
+            checkpoint_state_dict = safetensors.torch.load_file(
+                os.path.join(args.swap_from_path, "model.safetensors"),
+                device="cuda" if torch.cuda.is_available() else "cpu",
+            )
+
+            with open(os.path.join(args.swap_from_path, "config.json"), "r") as f:
+                checkpoint_config = json.load(f)
+
+            config = GPT2Config(
+                n_layer=checkpoint_config["n_layer"],
+                n_embd=checkpoint_config["n_embd"],
+                n_head=checkpoint_config["n_head"],
+                n_inner=checkpoint_config["n_inner"],
+            )
+            source = "swap_from_path"
+        else:
+            print("NOT USING PRETRAINED WEIGHTS - INITIALIZING FROM SCRATCH")
+            config = GPT2Config(
+                n_layer=args.n_layer,
+                n_embd=args.n_embd,
+                n_head=args.n_head,
+                n_inner=args.n_inner,
+            )
+            checkpoint_state_dict = None
+            source = "scratch"
+
+        return config, checkpoint_state_dict, source
+
+
+    def build_model_for_layer_type(self, config, args):
+        if args.layer_type == "kan":
+            model = GPT2LMHeadModelWithMetaRKAN(config, args)
+            load_meta_learners(model, args)
+        elif args.layer_type == "reduced":
+            model = GPT2LMHeadModelWithReducedRat(config, args)
+        else:
+            model = GPT2LMHeadModel(config)
+
+        return model
+
+
+    def load_or_init_weights(self, model, checkpoint_state_dict, args, source):
+        """
+        Handles all loading / init logic in one place.
+        """
+        if checkpoint_state_dict is None:
+            # Fresh init
+            model.init_weights()
+            if args.layer_type == "reduced":
+                initialize_reducedrat_layers(model)
+            return
+
+        # We have a checkpoint
+        if args.layer_type == "kan":
+            # KAN-specific state-dict surgery
+            checkpoint_state_dict = swap_meta_state_dict(
+                checkpoint_state_dict,
+                strip_state_dict_prefix(model.state_dict()),
+                args,
+            )
+            missing_keys, unexpected_keys = model.load_state_dict(
+                add_prefix_to_state_dict(checkpoint_state_dict),
+                strict=False,
+            )
+            print("Checking metalearner params after loading state dict")
+            self.check_metalearner_params()
+            if missing_keys:
+                print("Missing keys:", missing_keys)
+            if unexpected_keys:
+                print("Unexpected keys:", unexpected_keys)
+        elif args.layer_type == "reduced":
+            checkpoint_state_dict = swap_reduced_state_dict(
+                checkpoint_state_dict,
+                strip_state_dict_prefix(model.state_dict()),
+                args,
+            )
+            missing_keys, unexpected_keys = model.load_state_dict(
+                add_prefix_to_state_dict(checkpoint_state_dict),
+                strict=False,
+            )
+            if missing_keys:
+                print("Missing keys:", missing_keys)
+            if unexpected_keys:
+                print("Unexpected keys:", unexpected_keys)
+        else:
+            # Non-KAN branch
+            if source == "swap_from_path":
+                raise Exception("Not implemented swap_from_path with MLP yet!")
+            missing_keys, unexpected_keys = model.load_state_dict(
+                checkpoint_state_dict,
+                strict=False,
+            )
+            if missing_keys:
+                print("Missing keys:", missing_keys)
+            if unexpected_keys:
+                print("Unexpected keys:", unexpected_keys)
+   
 
     def load_model(self, args):
         print("BEFORE MODEL LOAD:", datetime.datetime.now(), flush=True)
         self.times["before_model"] = time.time()
-        pretrained_model = GPT2LMHeadModel.from_pretrained('gpt2')
-        if args.use_kan:
-            config = GPT2Config()
-            self.model = GPT2LMHeadModelWithMetaRKAN(config)
-            load_meta_learners(self.model, args)
-            checkpoint_state_dict = swap_meta_state_dict(strip_state_dict_prefix(pretrained_model.state_dict()), strip_state_dict_prefix(self.model.state_dict()), args)
-            missing_keys, unexpected_keys = self.model.load_state_dict(add_prefix_to_state_dict(checkpoint_state_dict), strict=False)
-            print("Checking metalearner params after loading state dict")
-            self.check_metalearner_params()
-            if missing_keys: print("Missing keys:", missing_keys)
-            if unexpected_keys: print("Unexpected keys:", unexpected_keys)
-        else:
-            self.model = pretrained_model
+        config, checkpoint_state_dict, source = self.build_config_and_checkpoint(args)
+        self.model = self.build_model_for_layer_type(config, args)
+        self.load_or_init_weights(self.model, checkpoint_state_dict, args, source)
         # self.register_grad_divisors(self.model, args)
         print(self.model, flush=True)
         print("AFTER MODEL LOAD:", datetime.datetime.now(), flush=True)
@@ -325,7 +445,6 @@ class TrainerWrapper:
             per_device_eval_batch_size=args.per_device_eval_batch_size,
             weight_decay=args.weight_decay,
             eval_steps=args.eval_steps,
-            save_only_model=True,
             max_grad_norm=args.max_grad_norm,
             num_train_epochs=args.num_train_epochs,
             save_strategy=args.save_strategy,
@@ -338,6 +457,7 @@ class TrainerWrapper:
             logging_first_step=True,  # Log the first step
             log_level="info",  # Set the logging level
             log_level_replica="info",  # Set the logging level for replicas
+            eval_on_start=args.eval_on_start
         )
 
         trainer_callbacks=[temperatureSchedulerCallback()] if args.custom_module == "sampled_linear" else []
@@ -369,7 +489,13 @@ class TrainerWrapper:
     def train(self):
         print("CALLING TRAINER.TRAIN():", datetime.datetime.now(), flush=True)
         self.times["train_start"] = time.time()
-        self.trainer.train(resume_from_checkpoint=self.resume_from_checkpoint)
+        checkpoint = self.resume_from_checkpoint
+        if type(self.checkpoint_path) == str:
+            checkpoint = self.checkpoint_path # prioritize specified path over boolean switch
+            print(f"Loading checkpoint from {checkpoint}")
+        elif checkpoint:
+            print(f"Loading last saved checkpoint from {self.output_dir}")
+        self.trainer.train(resume_from_checkpoint=checkpoint)
         print("TRAINER.TRAIN() DONE:", datetime.datetime.now(), flush=True)
         self.times["train_finish"] = time.time()
 

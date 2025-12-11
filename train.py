@@ -1,7 +1,34 @@
 import argparse
-import sys
-import time, datetime, signal
+import sys, os
+import time, datetime, signal, traceback, faulthandler
 from train_wrapper import TrainerWrapper
+
+def dump_traceback(label, sig, frame):
+    print(f"\n=== Received {label} ({sig}): dumping main-thread traceback ===\n",
+          file=sys.stderr)
+    traceback.print_stack(frame, file=sys.stderr)
+    sys.stderr.flush()
+    sys.stdout.flush()
+
+# Handlers
+def on_sigint(sig, frame):
+    dump_traceback("SIGINT", sig, frame)
+    # For interactive runs, I usually exit:
+    sys.exit(1)
+
+def on_sigterm(sig, frame):
+    dump_traceback("SIGTERM", sig, frame)
+    sys.exit(1)  # So SLURM sees job as finished
+
+def on_usr1(sig, frame):
+    dump_traceback("SIGUSR1", sig, frame)
+    # Keep running so you can "peek" without killing the job
+
+def on_usr2(sig, frame):
+    global STOP_REQUESTED
+    print("\n=== Received SIGUSR2: will request save+stop at next step ===\n",
+          file=sys.stderr, flush=True)
+    STOP_REQUESTED = True
 
 def print_summary(times):
     print("SUMMARY OF TIMES")
@@ -34,20 +61,27 @@ def print_summary(times):
 
     print("Key list:", list(times.keys()))
 
-def setup_sigterm_handler(times):
-    """Attach a SIGTERM handler that prints summary timing info."""
-
-    def handle_sigterm(signum, frame):
-        print("\nReceived SIGTERM — dumping timing info before exit.\n")
-        print_summary(times)
-        sys.exit(0)
-
-    signal.signal(signal.SIGTERM, handle_sigterm)
+def register_handlers():
+    global STOP_REQUESTED
+    signal.signal(signal.SIGINT,  on_sigint)
+    signal.signal(signal.SIGTERM, on_sigterm)
+    signal.signal(signal.SIGUSR1, on_usr1)
+    signal.signal(signal.SIGUSR2, on_usr2)
+    faulthandler.register(signal.SIGINT,  file=sys.stderr, chain=True)
+    faulthandler.register(signal.SIGTERM, file=sys.stderr, chain=True)
+    faulthandler.register(signal.SIGUSR1, file=sys.stderr, chain=True)
+    faulthandler.register(signal.SIGUSR2, file=sys.stderr, chain=True)
+    
+    print(f"[signals] handlers installed in pid={os.getpid()}",
+          file=sys.stderr, flush=True)
 
 def main():
     print("SCRIPT START:", datetime.datetime.now(), flush=True)
     times = {"script_start": time.time()}
-    setup_sigterm_handler(times)
+    
+    # Register handlers
+    register_handlers()
+    
     parser = argparse.ArgumentParser()
     TrainerWrapper.add_arguments(parser)
     trainer = TrainerWrapper(parser.parse_args(sys.argv[1:]), times)
@@ -56,4 +90,5 @@ def main():
     finally:
         print_summary(times)
 
-main()
+if __name__ == "__main__":
+    main()
