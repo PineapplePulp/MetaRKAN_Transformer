@@ -32,10 +32,7 @@ class MetaRationalLinearDense(torch.nn.Module):
         )
         self.z = torch.nn.Parameter(
             torch.empty(in_features*out_features, 1)
-        ) 
-        self.z = torch.nn.Parameter(
-            torch.empty(in_features*out_features, 1)
-        ) 
+        )
 
         self.is_bias = bias
         if self.is_bias:
@@ -148,16 +145,22 @@ class GPT2LMHeadModelWithMetaRKAN(GPT2LMHeadModel):
 
 
 def swap_meta_state_dict(state_dict, new_model_state_dict, args):
+    # print(f"state_dict:\n{state_dict.keys()}")
+    # print(f"new state_dict:\n{new_model_state_dict.keys()}", flush=True)
     for key in state_dict.keys():
-        if key in new_model_state_dict.keys():
-            new_model_state_dict[key] = state_dict[key]
+        print(f"Assessing {key}")
+        if key.replace('transformer.', '') in new_model_state_dict.keys():
+            print(f"Direct transfer: new[{key}] = old[{key}]")
+            new_model_state_dict[key.replace('transformer.', '')] = state_dict[key]
             continue
 
         for module in args.modules_to_include:
+            # print(f"Checking {module} for targeted transfer")
             if module in key or 'all' in args.modules_to_include:
                 if 'weight' in key:
+                    # print(f"Targeted transfer: new[{key}] = old[{key}]")
                     key = key.replace('.weight', '')
-                    new_model_state_dict[key + '.z'] = state_dict[key + '.weight'].transpose(0,1).flatten().contiguous()[:, None]
+                    new_model_state_dict[key.replace('transformer.', '') + '.z'] = state_dict[key + '.weight'].transpose(0,1).flatten().contiguous()[:, None]
                     if args.meta_learner_path == None:
                         new_model_key = key + '.meta_learner.0.weight'
                         new_weight = torch.zeros_like(new_model_state_dict[new_model_key])
