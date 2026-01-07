@@ -261,16 +261,10 @@ class TrainerWrapper:
                 os.path.join(args.swap_from_path, "model.safetensors"),
                 device="cuda" if torch.cuda.is_available() else "cpu",
             )
-
             with open(os.path.join(args.swap_from_path, "config.json"), "r") as f:
                 checkpoint_config = json.load(f)
 
-            config = GPT2Config(
-                n_layer=checkpoint_config["n_layer"],
-                n_embd=checkpoint_config["n_embd"],
-                n_head=checkpoint_config["n_head"],
-                n_inner=checkpoint_config["n_inner"],
-            )
+            config = GPT2Config.from_pretrained(args.swap_from_path)
             source = "swap_from_path"
         else:
             print("NOT USING PRETRAINED WEIGHTS - INITIALIZING FROM SCRATCH")
