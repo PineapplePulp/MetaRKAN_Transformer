@@ -6,11 +6,8 @@ import sys
 import os
 from transformers import GPT2LMHeadModel
 from random import sample
-print("Importing MetaLearner", flush=True)
-
-dir_path = os.path.dirname(os.path.abspath(__file__))
-sys.path.append(os.path.dirname(dir_path))
 from models.meta_learner import MetaLearner
+import safetensors.torch
 
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 sys.path.append(os.path.dirname(SCRIPT_DIR))
@@ -23,7 +20,6 @@ print("Printing arguments", flush=True)
 parser = argparse.ArgumentParser()
 parser.add_argument("--save_path", type=str, default="")
 parser.add_argument("--gate_coeff", type=float, default=0.1)
-parser.add_argument("--save_only_state_dict", action="store_true")
 subparsers = parser.add_subparsers(help="subcommand help")
 parser_manual = subparsers.add_parser("manual", help="Sets meta-learners to be the identity function on output[1], zero otherwise")
 parser_train = subparsers.add_parser("train", help="Trains the meta-learner to be the identity function  on output[1], zero otherwise, using GPT2 weights to build a training set")
@@ -32,6 +28,7 @@ parser_train = subparsers.add_parser("train", help="Trains the meta-learner to b
 parser_train.add_argument("--batch_size", type=int, default=128)
 parser_train.add_argument("--dataset_size", type=int, default=4096)
 parser_train.add_argument("--epochs", type=int, default=32)
+parser_train.add_argument("--source_path", type=str, default=None) # If default,, use GPT2LMHeadModel.from_pretrained('gpt')
 
 args = parser.parse_args(sys.argv[1:])
 
@@ -40,7 +37,11 @@ device = "cuda" if torch.cuda.is_available() else "cpu"
 source_model, source_weights = None, {}
 mode = 1 if hasattr(args, "epochs") else 0 # 1 for training, 0 for manual
 if mode == 1:
-    source_model = GPT2LMHeadModel.from_pretrained('gpt2')
+    source_model = None
+    if args.source_path is None:
+        GPT2LMHeadModel.from_pretrained('gpt2')
+    else:
+       source_model = GPT2LMHeadModel.from_pretrained(args.source_path) 
     print("Weights from GPT2 that were loaded:", flush=True)
     for n, p in source_model.named_parameters():
         if n.find("mlp.c_fc.weight") != -1 or n.find("mlp.c_proj.weight") != -1:
@@ -90,10 +91,7 @@ if mode == 1:
 
             print(f"Epoch {epoch:02d} | Loss {epoch_loss:.6f} | MAE(2nd) {mae_2nd:.6f} | MAE(others) {mae_others:.6f}")
         
-        if args.save_only_state_dict:
-            torch.save(model.state_dict(), os.path.join(args.save_path, f"{key}.META_LEARNER_STATE_DICT.pt"))
-        else:
-            torch.save(model, os.path.join(args.save_path, f"{key}.META_LEARNER.pt"))
+        torch.save(model.state_dict(), os.path.join(args.save_path, f"{key}.META_LEARNER_STATE_DICT.pt"))
 elif mode == 0:
     model = MetaLearner(gate_coeff=args.gate_coeff).to(device)
     # adapted from swap_meta_state_dict
@@ -108,10 +106,7 @@ elif mode == 0:
         model.layers[2].weight.data[1][1] = -1/abs(new_weight[1])
     # check model on a sample
     print(f"model(2.122)={model(torch.tensor([[2.122]]).to(device))}")
-    if args.save_only_state_dict:
-        torch.save(model.state_dict(), os.path.join(args.save_path, "meta_learner_state_dict.pt"))
-    else:
-        torch.save(model, os.path.join(args.save_path, "meta_learner.pt"))
+    torch.save(model.state_dict(), os.path.join(args.save_path, "meta_learner_state_dict.pt"))
 
     # in case per-layer changes are needed
     # for i in range(12):

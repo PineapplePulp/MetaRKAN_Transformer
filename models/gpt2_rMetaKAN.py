@@ -17,7 +17,8 @@ class MetaRationalLinearDense(torch.nn.Module):
             m=4,
             n=3,
             d=32,
-            bias=True
+            bias=True,
+            gate_coeff=0.1
     ):
         super(MetaRationalLinearDense, self).__init__()
         self.in_features = in_features
@@ -25,11 +26,7 @@ class MetaRationalLinearDense(torch.nn.Module):
 
         self.params = self.in_features * self.out_features
 
-        self.meta_learner = torch.nn.Sequential(
-            torch.nn.Linear(1, d, bias=False),
-            torch.nn.ReLU(),
-            torch.nn.Linear(d, m+n, bias=False),
-        )
+        self.meta_learner = MetaLearner(gate_coeff=gate_coeff)
         self.z = torch.nn.Parameter(
             torch.empty(in_features*out_features, 1)
         )
@@ -85,8 +82,8 @@ class GPT2MetaRKAN(GPT2MLP):
     def __init__(self, intermediate_size, config, args):
         super().__init__(intermediate_size, config)
         embed_dim = config.hidden_size
-        self.c_fc = MetaRationalLinearDense(intermediate_size, embed_dim, m=int(args.numerator_degree), n=int(args.denominator_degree))
-        self.c_proj = MetaRationalLinearDense(config.hidden_size, intermediate_size, m=int(args.numerator_degree), n=int(args.denominator_degree))
+        self.c_fc = MetaRationalLinearDense(intermediate_size, embed_dim, m=int(args.numerator_degree), n=int(args.denominator_degree), gate_coeff=args.gate_coeff)
+        self.c_proj = MetaRationalLinearDense(config.hidden_size, intermediate_size, m=int(args.numerator_degree), n=int(args.denominator_degree), gate_coeff=args.gate_coeff)
         self.act = ACT2FN[config.activation_function]
         self.dropout = nn.Dropout(config.resid_pdrop)
 
@@ -145,8 +142,8 @@ class GPT2LMHeadModelWithMetaRKAN(GPT2LMHeadModel):
 
 
 def swap_meta_state_dict(state_dict, new_model_state_dict, args):
-    # print(f"state_dict:\n{state_dict.keys()}")
-    # print(f"new state_dict:\n{new_model_state_dict.keys()}", flush=True)
+    print(f"state_dict:\n{state_dict.keys()}")
+    print(f"new state_dict:\n{new_model_state_dict.keys()}", flush=True)
     for key in state_dict.keys():
         print(f"Assessing {key}")
         if key.replace('transformer.', '') in new_model_state_dict.keys():
@@ -162,28 +159,30 @@ def swap_meta_state_dict(state_dict, new_model_state_dict, args):
                     key = key.replace('.weight', '')
                     new_model_state_dict[key.replace('transformer.', '') + '.z'] = state_dict[key + '.weight'].transpose(0,1).flatten().contiguous()[:, None]
                     if args.meta_learner_path == None:
-                        new_model_key = key + '.meta_learner.0.weight'
-                        new_weight = torch.zeros_like(new_model_state_dict[new_model_key])
+                        new_model_key = key + '.meta_learner.layers.0.weight'
+                        new_weight = torch.zeros_like(new_model_state_dict[new_model_key.replace('transformer.', '')])
                         torch.nn.init.xavier_normal_(new_weight, gain=1)
                         new_weight[0] = abs(new_weight[0])
                         new_weight[1] = -abs(new_weight[1])
-                        new_model_state_dict[new_model_key] = new_weight
-                        new_model_key = key + '.meta_learner.2.weight'
-                        new_model_state_dict[new_model_key] = torch.zeros_like(new_model_state_dict[new_model_key])
-                        new_model_state_dict[new_model_key][1][0] = 1/abs(new_weight[0])
-                        new_model_state_dict[new_model_key][1][1] = -1/abs(new_weight[1])
+                        new_model_state_dict[new_model_key.replace('transformer.', '')] = new_weight
+                        new_model_key = key + '.meta_learner.layers.2.weight'
+                        new_model_state_dict[new_model_key.replace('transformer.', '')] = torch.zeros_like(new_model_state_dict[new_model_key.replace('transformer.', '')])
+                        new_model_state_dict[new_model_key.replace('transformer.', '')][1][0] = 1/abs(new_weight[0])
+                        new_model_state_dict[new_model_key.replace('transformer.', '')][1][1] = -1/abs(new_weight[1])
     return new_model_state_dict
 
 
 def load_meta_learners(model, args):
-    if os.path.isdir(args.meta_learner_path):
+    if args.meta_learner_path is None:
+        print("Not loading meta_learners", flush=True)
+    elif os.path.isdir(args.meta_learner_path):
         for i in range(len(model.transformer.h)):
-            model.transformer.h[i].mlp.c_proj.meta_learner = torch.load(os.path.join(args.meta_learner_path, f"transformer.h.{i}.mlp.c_proj.weight.META_LEARNER.pt"), weights_only=False)
-            model.transformer.h[i].mlp.c_fc.meta_learner = torch.load(os.path.join(args.meta_learner_path, f"transformer.h.{i}.mlp.c_fc.weight.META_LEARNER.pt"), weights_only=False)
+            model.transformer.h[i].mlp.c_proj.meta_learner.load_state_dict(torch.load(os.path.join(args.meta_learner_path, f"transformer.h.{i}.mlp.c_proj.weight.META_LEARNER_STATE_DICT.pt")))
+            model.transformer.h[i].mlp.c_fc.meta_learner.load_state_dict(torch.load(os.path.join(args.meta_learner_path, f"transformer.h.{i}.mlp.c_fc.weight.META_LEARNER_STATE_DICT.pt")))
     else:
         for i in range(len(model.transformer.h)):
-            model.transformer.h[i].mlp.c_proj.meta_learner = torch.load(args.meta_learner_path, weights_only=False)
-            model.transformer.h[i].mlp.c_fc.meta_learner = torch.load(args.meta_learner_path, weights_only=False)
+            model.transformer.h[i].mlp.c_proj.meta_learner.load_state_dict(torch.load(args.meta_learner_path))
+            model.transformer.h[i].mlp.c_fc.meta_learner.load_state_dict(torch.load(args.meta_learner_path))
         
 
 def get_pnorm(module, name_substr):

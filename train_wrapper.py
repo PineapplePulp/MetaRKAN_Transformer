@@ -200,6 +200,7 @@ class TrainerWrapper:
         parser.add_argument("--n_embd", type=int, default=768)
         parser.add_argument("--n_head", type=int, default=12)
         parser.add_argument("--n_inner", type=int, default=4*768)
+        parser.add_argument("--gate_coeff", type=float, default=None)
     
     def freeze_modules(self, module, args, parent_name=""):
         for name, child in module.named_children():
