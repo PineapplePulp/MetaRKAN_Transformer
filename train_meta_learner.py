@@ -42,7 +42,7 @@ mode = 1 if hasattr(args, "epochs") else 0 # 1 for training, 0 for manual
 if mode == 1:
     source_model = None
     if args.source_path is None:
-        GPT2LMHeadModel.from_pretrained('gpt2')
+        source_model = GPT2LMHeadModel.from_pretrained('gpt2')
     else:
         if args.layer_type == "kan":
             source_model = GPT2LMHeadModelWithMetaRKAN.from_pretrained(args.source_path) 
