@@ -135,6 +135,7 @@ class StepTimerCallback(TrainerCallback):
 class TrainerWrapper:
     def __init__(self, args, times):
         self.times = times
+        self.print_timestamps = False if times is None else True
         torch.manual_seed(seed=args.seed)
         self.resume_from_checkpoint = args.resume_from_checkpoint
         self.checkpoint_path = args.checkpoint_path
@@ -220,8 +221,9 @@ class TrainerWrapper:
     
     
     def insert_weights(self, args):
-        print("BEFORE WEIGHT INSERTION:", datetime.datetime.now(), flush=True)
-        self.times["before_weights"] = time.time()
+        if self.print_timestamps:
+            print("BEFORE WEIGHT INSERTION:", datetime.datetime.now(), flush=True)
+            self.times["before_weights"] = time.time()
         if 'safetensor' in args.checkpoint_path:
             checkpoint_state_dict = safetensors.torch.load_file(args.checkpoint_path, device='cuda' if torch.cuda.is_available() else 'cpu')
         elif '.' not in args.checkpoint_path:
@@ -245,8 +247,9 @@ class TrainerWrapper:
 
         if args.cluster_size > 1:
             cluster_rational_linear(self.model, args.cluster_size)
-        print("AFTER WEIGHT INSERTION:", datetime.datetime.now(), flush=True)
-        self.times["after_weights"] = time.time()
+        if self.print_timestamps:
+            print("AFTER WEIGHT INSERTION:", datetime.datetime.now(), flush=True)
+            self.times["after_weights"] = time.time()
         
 
     def build_config_and_checkpoint(self, args):
@@ -283,10 +286,18 @@ class TrainerWrapper:
 
     def build_model_for_layer_type(self, config, args):
         if args.layer_type == "kan":
-            model = GPT2LMHeadModelWithMetaRKAN(config, args)
+            config.numerator_degree = args.numerator_degree
+            config.denominator_degree = args.denominator_degree
+            config.gate_coeff = args.gate_coeff
+            config.bias = args.bias
+            model = GPT2LMHeadModelWithMetaRKAN(config)
             load_meta_learners(model, args)
         elif args.layer_type == "reduced":
-            model = GPT2LMHeadModelWithReducedRat(config, args)
+            config.numerator_degree = args.numerator_degree
+            config.denominator_degree = args.denominator_degree
+            config.v_proj = args.v_proj
+            config.bias = args.bias
+            model = GPT2LMHeadModelWithReducedRat(config)
         else:
             model = GPT2LMHeadModel(config)
 
@@ -316,8 +327,8 @@ class TrainerWrapper:
                 add_prefix_to_state_dict(checkpoint_state_dict),
                 strict=False,
             )
-            print("Checking metalearner params after loading state dict")
-            self.check_metalearner_params()
+            # print("Checking metalearner params after loading state dict")
+            # self.check_metalearner_params()
             if missing_keys:
                 print("Missing keys:", missing_keys)
             if unexpected_keys:
@@ -351,19 +362,22 @@ class TrainerWrapper:
    
 
     def load_model(self, args):
-        print("BEFORE MODEL LOAD:", datetime.datetime.now(), flush=True)
-        self.times["before_model"] = time.time()
+        if self.print_timestamps:
+            print("BEFORE MODEL LOAD:", datetime.datetime.now(), flush=True)
+            self.times["before_model"] = time.time()
         config, checkpoint_state_dict, source = self.build_config_and_checkpoint(args)
         self.model = self.build_model_for_layer_type(config, args)
         self.load_or_init_weights(self.model, checkpoint_state_dict, args, source)
         # self.register_grad_divisors(self.model, args)
         print(self.model, flush=True)
-        print("AFTER MODEL LOAD:", datetime.datetime.now(), flush=True)
-        self.times["after_model"] = time.time()
+        if self.print_timestamps:
+            print("AFTER MODEL LOAD:", datetime.datetime.now(), flush=True)
+            self.times["after_model"] = time.time()
     
     def load_dataset(self, args):
-        print("BEFORE DATASET LOAD:", datetime.datetime.now(), flush=True)
-        self.times["before_data"] = time.time()
+        if self.print_timestamps:
+            print("BEFORE DATASET LOAD:", datetime.datetime.now(), flush=True)
+            self.times["before_data"] = time.time()
         train_dataset = load_dataset(args.train_set, args.train_subset, split="train")
         validation_dataset = load_dataset(args.train_set, args.train_subset, split="validation[:1000]")
         test_dataset = load_dataset(args.train_set, args.train_subset, split="test")
@@ -386,13 +400,15 @@ class TrainerWrapper:
         self.test_dataset = tokenized_eval
 
         self.datacollator = DataCollatorForLanguageModeling(tokenizer=self.tokenizer, mlm=False)
-        print("AFTER DATASET LOAD:", datetime.datetime.now(), flush=True)
-        self.times["after_data"] = time.time()
+        if self.print_timestamps:
+            print("AFTER DATASET LOAD:", datetime.datetime.now(), flush=True)
+            self.times["after_data"] = time.time()
 
     
     def initialize_trainer(self, args):
-        print("BEFORE TRAINER INITIALIZATION:", datetime.datetime.now(), flush=True)
-        self.times["before_trainer"] = time.time()
+        if self.print_timestamps:
+            print("BEFORE TRAINER INITIALIZATION:", datetime.datetime.now(), flush=True)
+            self.times["before_trainer"] = time.time()
         def compute_metrics(eval_pred):
                 logits, labels = eval_pred.predictions, eval_pred.label_ids
 
@@ -470,8 +486,9 @@ class TrainerWrapper:
             callbacks=trainer_callbacks
         )
         
-        print("AFTER TRAINER INITIALIZATION:", datetime.datetime.now(), flush=True)
-        self.times["after_trainer"] = time.time()
+        if self.print_timestamps:
+            print("AFTER TRAINER INITIALIZATION:", datetime.datetime.now(), flush=True)
+            self.times["after_trainer"] = time.time()
     
     def check_metalearner_params(self):
         print("Logging L2 sums of meta-learner weights")
@@ -482,8 +499,9 @@ class TrainerWrapper:
             print(f"h[{i}].mlp.c_fc: {get_pnorm(c_fc_ml, 'weight')}")
 
     def train(self):
-        print("CALLING TRAINER.TRAIN():", datetime.datetime.now(), flush=True)
-        self.times["train_start"] = time.time()
+        if self.print_timestamps:
+            print("CALLING TRAINER.TRAIN():", datetime.datetime.now(), flush=True)
+            self.times["train_start"] = time.time()
         checkpoint = self.resume_from_checkpoint
         if type(self.checkpoint_path) == str:
             checkpoint = self.checkpoint_path # prioritize specified path over boolean switch
@@ -491,8 +509,9 @@ class TrainerWrapper:
         elif checkpoint:
             print(f"Loading last saved checkpoint from {self.output_dir}")
         self.trainer.train(resume_from_checkpoint=checkpoint)
-        print("TRAINER.TRAIN() DONE:", datetime.datetime.now(), flush=True)
-        self.times["train_finish"] = time.time()
+        if self.print_timestamps:
+            print("TRAINER.TRAIN() DONE:", datetime.datetime.now(), flush=True)
+            self.times["train_finish"] = time.time()
 
     def evaluate(self):
         results = self.trainer.evaluate()

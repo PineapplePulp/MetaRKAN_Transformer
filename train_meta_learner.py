@@ -8,6 +8,8 @@ from transformers import GPT2LMHeadModel
 from random import sample
 from models.meta_learner import MetaLearner
 import safetensors.torch
+from models.gpt2_rMetaKAN import GPT2LMHeadModelWithMetaRKAN
+from models.gpt2_rRational import GPT2LMHeadModelWithReducedRat
 
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 sys.path.append(os.path.dirname(SCRIPT_DIR))
@@ -19,7 +21,7 @@ print("Printing arguments", flush=True)
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--save_path", type=str, default="")
-parser.add_argument("--gate_coeff", type=float, default=0.1)
+parser.add_argument("--gate_coeff", type=float, default=None)
 subparsers = parser.add_subparsers(help="subcommand help")
 parser_manual = subparsers.add_parser("manual", help="Sets meta-learners to be the identity function on output[1], zero otherwise")
 parser_train = subparsers.add_parser("train", help="Trains the meta-learner to be the identity function  on output[1], zero otherwise, using GPT2 weights to build a training set")
@@ -29,6 +31,7 @@ parser_train.add_argument("--batch_size", type=int, default=128)
 parser_train.add_argument("--dataset_size", type=int, default=4096)
 parser_train.add_argument("--epochs", type=int, default=32)
 parser_train.add_argument("--source_path", type=str, default=None) # If default,, use GPT2LMHeadModel.from_pretrained('gpt')
+parser_train.add_argument("--layer_type", type=str, default="reduced")
 
 args = parser.parse_args(sys.argv[1:])
 
@@ -41,7 +44,14 @@ if mode == 1:
     if args.source_path is None:
         GPT2LMHeadModel.from_pretrained('gpt2')
     else:
-       source_model = GPT2LMHeadModel.from_pretrained(args.source_path) 
+        if args.layer_type == "kan":
+            source_model = GPT2LMHeadModelWithMetaRKAN.from_pretrained(args.source_path) 
+        elif args.layer_type == "reduced":
+            source_model = GPT2LMHeadModelWithReducedRat.from_pretrained(args.source_path)
+        elif args.layer_type == "mlp":
+            source_model = GPT2LMHeadModel.from_pretrained(args.source_path)
+        else:
+            raise Exception("Error: argument layer_type has unrecognized input")
     print("Weights from GPT2 that were loaded:", flush=True)
     for n, p in source_model.named_parameters():
         if n.find("mlp.c_fc.weight") != -1 or n.find("mlp.c_proj.weight") != -1:
@@ -59,7 +69,7 @@ if mode == 1:
         y = torch.zeros(args.dataset_size, model.k)
         x = torch.tensor(x).to(device)
         y[:,1] = x
-        x = torch.tensor(x).view(-1, 1)
+        x = x.view(-1, 1)
         y = y.to(device)
         print(f"Datasets constructed:\nY={y[:2]}\nX={x[:2]}", flush=True)
         

@@ -79,17 +79,17 @@ class MetaRationalLinearDense(torch.nn.Module):
 
 
 class GPT2MetaRKAN(GPT2MLP):
-    def __init__(self, intermediate_size, config, args):
+    def __init__(self, intermediate_size, config):
         super().__init__(intermediate_size, config)
         embed_dim = config.hidden_size
-        self.c_fc = MetaRationalLinearDense(intermediate_size, embed_dim, m=int(args.numerator_degree), n=int(args.denominator_degree), gate_coeff=args.gate_coeff)
-        self.c_proj = MetaRationalLinearDense(config.hidden_size, intermediate_size, m=int(args.numerator_degree), n=int(args.denominator_degree), gate_coeff=args.gate_coeff)
+        self.c_fc = MetaRationalLinearDense(intermediate_size, embed_dim, m=int(config.numerator_degree), n=int(config.denominator_degree), bias=config.bias, gate_coeff=config.gate_coeff)
+        self.c_proj = MetaRationalLinearDense(config.hidden_size, intermediate_size, m=int(config.numerator_degree), n=int(config.denominator_degree), bias=config.bias, gate_coeff=config.gate_coeff)
         self.act = ACT2FN[config.activation_function]
         self.dropout = nn.Dropout(config.resid_pdrop)
 
 
 class GPT2BlockWithMetaRKAN(GPT2Block):
-    def __init__(self, config, args, layer_idx=None):
+    def __init__(self, config, layer_idx=None):
         super().__init__(config, layer_idx)
         hidden_size = config.hidden_size
         inner_dim = config.n_inner if config.n_inner is not None else 4 * hidden_size
@@ -102,10 +102,10 @@ class GPT2BlockWithMetaRKAN(GPT2Block):
             self.crossattention = GPT2Attention(config=config, is_cross_attention=True, layer_idx=layer_idx)
             self.ln_cross_attn = nn.LayerNorm(hidden_size, eps=config.layer_norm_epsilon)
 
-        self.mlp = GPT2MetaRKAN(inner_dim, config, args)
+        self.mlp = GPT2MetaRKAN(inner_dim, config)
 
 class GPT2ModelWithMetaRKAN(GPT2Model):
-    def __init__(self, config, args):
+    def __init__(self, config):
         super().__init__(config)
 
         self.embed_dim = config.hidden_size
@@ -114,7 +114,7 @@ class GPT2ModelWithMetaRKAN(GPT2Model):
         self.wpe = nn.Embedding(config.max_position_embeddings, self.embed_dim)
 
         self.drop = nn.Dropout(config.embd_pdrop)
-        self.h = nn.ModuleList([GPT2BlockWithMetaRKAN(config, args, layer_idx=i) for i in range(config.num_hidden_layers)])
+        self.h = nn.ModuleList([GPT2BlockWithMetaRKAN(config, layer_idx=i) for i in range(config.num_hidden_layers)])
         self.ln_f = nn.LayerNorm(self.embed_dim, eps=config.layer_norm_epsilon)
 
         # Model parallel
@@ -128,9 +128,9 @@ class GPT2ModelWithMetaRKAN(GPT2Model):
 
 
 class GPT2LMHeadModelWithMetaRKAN(GPT2LMHeadModel):
-    def __init__(self, config, args):
+    def __init__(self, config):
         super().__init__(config)
-        self.transformer = GPT2ModelWithMetaRKAN(config, args)
+        self.transformer = GPT2ModelWithMetaRKAN(config)
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
 
         # Model parallel
@@ -142,20 +142,14 @@ class GPT2LMHeadModelWithMetaRKAN(GPT2LMHeadModel):
 
 
 def swap_meta_state_dict(state_dict, new_model_state_dict, args):
-    print(f"state_dict:\n{state_dict.keys()}")
-    print(f"new state_dict:\n{new_model_state_dict.keys()}", flush=True)
     for key in state_dict.keys():
-        print(f"Assessing {key}")
         if key.replace('transformer.', '') in new_model_state_dict.keys():
-            print(f"Direct transfer: new[{key}] = old[{key}]")
             new_model_state_dict[key.replace('transformer.', '')] = state_dict[key]
             continue
 
         for module in args.modules_to_include:
-            # print(f"Checking {module} for targeted transfer")
             if module in key or 'all' in args.modules_to_include:
                 if 'weight' in key:
-                    # print(f"Targeted transfer: new[{key}] = old[{key}]")
                     key = key.replace('.weight', '')
                     new_model_state_dict[key.replace('transformer.', '') + '.z'] = state_dict[key + '.weight'].transpose(0,1).flatten().contiguous()[:, None]
                     if args.meta_learner_path == None:

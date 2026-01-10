@@ -95,17 +95,17 @@ class ReducedRationalLinear(torch.nn.Module):
 
 
 class GPT2ReducedRat(GPT2MLP):
-    def __init__(self, intermediate_size, config, args):
+    def __init__(self, intermediate_size, config):
         super().__init__(intermediate_size, config)
         embed_dim = config.hidden_size
-        self.c_fc = ReducedRationalLinear(intermediate_size, embed_dim, m=args.numerator_degree, n=args.denominator_degree, v_proj=args.v_proj, bias=args.bias)
-        self.c_proj = ReducedRationalLinear(config.hidden_size, intermediate_size, m=args.numerator_degree, n=args.denominator_degree, v_proj=args.v_proj, bias=args.bias)
+        self.c_fc = ReducedRationalLinear(intermediate_size, embed_dim, m=config.numerator_degree, n=config.denominator_degree, v_proj=config.v_proj, bias=config.bias)
+        self.c_proj = ReducedRationalLinear(config.hidden_size, intermediate_size, m=config.numerator_degree, n=config.denominator_degree, v_proj=config.v_proj, bias=config.bias)
         self.act = ACT2FN[config.activation_function]
         self.dropout = nn.Dropout(config.resid_pdrop)
 
 
 class GPT2BlockWithReducedRat(GPT2Block):
-    def __init__(self, config, args, layer_idx=None):
+    def __init__(self, config, layer_idx=None):
         super().__init__(config, layer_idx)
         hidden_size = config.hidden_size
         inner_dim = config.n_inner if config.n_inner is not None else 4 * hidden_size
@@ -118,10 +118,10 @@ class GPT2BlockWithReducedRat(GPT2Block):
             self.crossattention = GPT2Attention(config=config, is_cross_attention=True, layer_idx=layer_idx)
             self.ln_cross_attn = nn.LayerNorm(hidden_size, eps=config.layer_norm_epsilon)
 
-        self.mlp = GPT2ReducedRat(inner_dim, config, args)
+        self.mlp = GPT2ReducedRat(inner_dim, config)
 
 class GPT2ModelWithReducedRat(GPT2Model):
-    def __init__(self, config, args):
+    def __init__(self, config):
         super().__init__(config)
 
         self.embed_dim = config.hidden_size
@@ -130,7 +130,7 @@ class GPT2ModelWithReducedRat(GPT2Model):
         self.wpe = nn.Embedding(config.max_position_embeddings, self.embed_dim)
 
         self.drop = nn.Dropout(config.embd_pdrop)
-        self.h = nn.ModuleList([GPT2BlockWithReducedRat(config, args, layer_idx=i) for i in range(config.num_hidden_layers)])
+        self.h = nn.ModuleList([GPT2BlockWithReducedRat(config, layer_idx=i) for i in range(config.num_hidden_layers)])
         self.ln_f = nn.LayerNorm(self.embed_dim, eps=config.layer_norm_epsilon)
 
         # Model parallel
@@ -144,9 +144,9 @@ class GPT2ModelWithReducedRat(GPT2Model):
 
 
 class GPT2LMHeadModelWithReducedRat(GPT2LMHeadModel):
-    def __init__(self, config, args):
+    def __init__(self, config):
         super().__init__(config)
-        self.transformer = GPT2ModelWithReducedRat(config, args)
+        self.transformer = GPT2ModelWithReducedRat(config)
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
 
         # Model parallel

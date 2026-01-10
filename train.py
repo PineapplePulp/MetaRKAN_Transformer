@@ -13,22 +13,14 @@ def dump_traceback(label, sig, frame):
 # Handlers
 def on_sigint(sig, frame):
     dump_traceback("SIGINT", sig, frame)
-    # For interactive runs, I usually exit:
     sys.exit(1)
 
 def on_sigterm(sig, frame):
     dump_traceback("SIGTERM", sig, frame)
-    sys.exit(1)  # So SLURM sees job as finished
+    sys.exit(1)
 
 def on_usr1(sig, frame):
     dump_traceback("SIGUSR1", sig, frame)
-    # Keep running so you can "peek" without killing the job
-
-def on_usr2(sig, frame):
-    global STOP_REQUESTED
-    print("\n=== Received SIGUSR2: will request save+stop at next step ===\n",
-          file=sys.stderr, flush=True)
-    STOP_REQUESTED = True
 
 def print_summary(times):
     print("SUMMARY OF TIMES")
@@ -75,20 +67,27 @@ def register_handlers():
     print(f"[signals] handlers installed in pid={os.getpid()}",
           file=sys.stderr, flush=True)
 
+def parse_arguments():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--add_signal_handlers", action="store_true")
+    parser.add_argument("--print_timestamps", action="store_true")
+    return parser
+
 def main():
-    print("SCRIPT START:", datetime.datetime.now(), flush=True)
-    times = {"script_start": time.time()}
-    
-    # Register handlers
-    register_handlers()
-    
+    args, unknown = parse_arguments().parse_known_args(sys.argv[1:])
+    if args.print_timestamps:
+        print("SCRIPT START:", datetime.datetime.now(), flush=True, enable=args.print_timestamps)
+    times = {"script_start": time.time()} if args.print_timestamps else None
+    if args.add_signal_handlers:
+        register_handlers()
     parser = argparse.ArgumentParser()
     TrainerWrapper.add_arguments(parser)
-    trainer = TrainerWrapper(parser.parse_args(sys.argv[1:]), times)
+    trainer = TrainerWrapper(parser.parse_args(unknown), times)
     try:
         trainer.train()
     finally:
-        print_summary(times)
+        if args.print_timestamps:
+            print_summary(times)
 
 if __name__ == "__main__":
     main()
