@@ -1,7 +1,8 @@
-from transformers import DataCollatorForSeq2Seq
 import torch
 from matplotlib import pyplot as plt
 import time
+import safetensors.torch
+import os
     
 def attention_plot(enc_attention, cross_attention, dec_attention, ):
     fig1, ax1 = plt.subplots()
@@ -53,3 +54,67 @@ def add_prefix_to_state_dict(state_dict, prefix='transformer.'):
         dict: A new state dictionary with the prefix added.
     """
     return {prefix + k: v for k, v in state_dict.items()}
+
+def build_config_checkpoint(args, config_class, pretrained_model_class):
+    if args.use_pretrained:
+        print("LOADING WEIGHTS FROM GPT2LMHeadModel.from_pretrained('gpt2')")
+        pretrained_model = pretrained_model_class.from_pretrained("gpt2")
+        config = pretrained_model.config
+        checkpoint_state_dict = strip_state_dict_prefix(pretrained_model.state_dict())
+        source = "pretrained"
+    elif args.swap_from_path is not None:
+        print(f"SWAPPING STATE_DICT FROM {args.swap_from_path}")
+        checkpoint_state_dict = safetensors.torch.load_file(
+            os.path.join(args.swap_from_path, "model.safetensors"),
+            device="cuda" if torch.cuda.is_available() else "cpu",
+        )
+
+        config = config_class.from_pretrained(args.swap_from_path)
+        source = "swap_from_path"
+    else:
+        print("NOT USING PRETRAINED WEIGHTS - INITIALIZING FROM SCRATCH")
+        config = config_class(
+            n_layer=args.n_layer,
+            n_embd=args.n_embd,
+            n_head=args.n_head,
+            n_inner=args.n_inner,
+        )
+        checkpoint_state_dict = None
+        source = "scratch"
+
+    return config, checkpoint_state_dict, source
+
+
+def build_model_for_layer_type(config, args, model_class, metalearner_load_func):
+    if args.layer_type == "kan":
+        config.numerator_degree = args.numerator_degree
+        config.denominator_degree = args.denominator_degree
+        config.gate_coeff = args.gate_coeff
+        config.bias = args.bias
+        model = model_class(config)
+        metalearner_load_func(model, args)
+    elif args.layer_type == "reduced":
+        config.numerator_degree = args.numerator_degree
+        config.denominator_degree = args.denominator_degree
+        config.v_proj = args.v_proj
+        config.bias = args.bias
+        model = model_class(config)
+    else:
+        model = model_class(config)
+    return model
+
+def freeze_modules(module, args, parent_name=""):
+    for name, child in module.named_children():
+        if parent_name + '.' + name in args.modules_to_freeze or 'all' in args.modules_to_freeze:
+            for name, param in child.named_parameters():
+                if 'numerator' in name:
+                    # Define a hook to zero out gradients for specific portion
+                    def hook_fn(grad):
+                        grad[..., 1] = 0  # Zero out the gradients for the column you want to freeze
+                        return grad
+                    # Register the hook to the parameter's backward pass
+                    param.register_hook(hook_fn)
+                elif hasattr(param, 'requires_grad'):
+                    param.requires_grad = False
+        else:
+            freeze_modules(child, args, name)

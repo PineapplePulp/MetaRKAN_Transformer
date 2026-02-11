@@ -1,20 +1,16 @@
-from transformers import TrainingArguments, Trainer, AutoModel, EarlyStoppingCallback, TrainerCallback, DataCollatorForLanguageModeling
+from transformers import TrainingArguments, Trainer, AutoModel, DataCollatorForLanguageModeling
 import safetensors.torch
-from models.gpt2_rMetaKAN import GPT2LMHeadModelWithMetaRKAN, swap_meta_state_dict, get_pnorm, load_meta_learners
+from models.gpt2_rMetaKAN import GPT2LMHeadModelWithMetaRKAN, get_pnorm, load_gpt2_meta_learners, swap_gpt2_meta_state_dict
 from models.gpt2_rRational import GPT2LMHeadModelWithReducedRat, swap_reduced_state_dict, initialize_reducedrat_layers
-from transformers import GPT2LMHeadModel, GPT2Config
-from transformers import GPT2Tokenizer
+from models.roberta_rMetaKAN import RobertaMetaRKANForMaskedLM, load_roberta_meta_learners
+from transformers import GPT2LMHeadModel, GPT2Config, GPT2Tokenizer
+from transformers import RobertaConfig, RobertaForMaskedLM, RobertaTokenizer
 from datasets import load_dataset
-import argparse
-from utils import strip_state_dict_prefix, add_prefix_to_state_dict
+from utils import strip_state_dict_prefix, add_prefix_to_state_dict, build_config_checkpoint, build_model_for_layer_type, freeze_modules
 import torch
 import torch.nn.functional as F
-import torch.nn as nn
-from dataclasses import dataclass, field
-import time
 import sys
-import time, datetime
-import os, json
+import time
 
 # STOP_REQUESTED = False
 
@@ -59,83 +55,8 @@ class GradNormTrainer(Trainer):
         sys.stderr.flush()
 
 
-class FlushTrainer(Trainer):
-    def log(self, logs, start_time=None):
-        super().log(logs, start_time)
-        sys.stdout.flush()
-        sys.stderr.flush()
-
-
-@dataclass
-class StepTimerState:
-    last_step_end: float = field(default_factory=time.time)
-    load_ema: float = 0.0
-    comp_ema: float = 0.0
-    tok_ema: float = 0.0
-    alpha: float = 0.05  # EMA smoothing
-
-class StepTimerCallback(TrainerCallback):
-    def __init__(self, count_tokens: bool = True, print_every: int = 50):
-        self.state = StepTimerState()
-        self.count_tokens = count_tokens
-        self.print_every = print_every
-        self._load_start = None
-        self._step_begin_time = None
-        self._pending_token_count = 0
-
-    def on_step_begin(self, args, state, control, **kwargs):
-        now = time.time()
-        # load time since previous step end
-        load_t = now - self.state.last_step_end
-        self.state.load_ema = (1 - self.state.alpha) * self.state.load_ema + self.state.alpha * load_t
-        self._step_begin_time = now
-
-        # (optional) tokens in current batch
-        if self.count_tokens and "inputs" in kwargs:
-            batch = kwargs["inputs"]
-            if isinstance(batch, dict) and "input_ids" in batch:
-                ids = batch["input_ids"]
-                # works for padded fixed-length; for packed/variable, sum per row length if available
-                try:
-                    self._pending_token_count = ids.numel()
-                except Exception:
-                    self._pending_token_count = 0
-
-    def on_step_end(self, args, state, control, **kwargs):
-        now = time.time()
-        comp_t = now - (self._step_begin_time or now)
-        self.state.comp_ema = (1 - self.state.alpha) * self.state.comp_ema + self.state.alpha * comp_t
-        self.state.last_step_end = now
-
-        if self._pending_token_count:
-            tok_per_s = self._pending_token_count / comp_t if comp_t > 0 else 0.0
-            self.state.tok_ema = (1 - self.state.alpha) * self.state.tok_ema + self.state.alpha * tok_per_s
-
-        if state.global_step % self.print_every == 0 and state.global_step > 0:
-            print(
-                f"[step {state.global_step}] "
-                f"load_ema={self.state.load_ema:.3f}s  "
-                f"compute_ema={self.state.comp_ema:.3f}s  "
-                f"ratio(load/compute)={self.state.load_ema / max(self.state.comp_ema,1e-6):.2f}  "
-                f"tok/s(EMA)={self.state.tok_ema:.0f} "
-                f"AT {datetime.datetime.now()}", flush=True
-            )
-        
-        # from  trainer_wrapper import STOP_REQUESTED
-        # if STOP_REQUESTED:
-        #     print(f"[STOP_REQUESTED] Received stop request at step {state.global_step}, saving and stopping.", flush=True)
-        
-        #     STOP_REQUESTED = False
-        
-        #     control.should_save=True
-        #     control.should_training_stop=True
-
-        # return control
-
 class TrainerWrapper:
-    def __init__(self, args, times):
-        self.times = times
-        self.print_timestamps = False if times is None else True
+    def __init__(self, args):
         torch.manual_seed(seed=args.seed)
         self.resume_from_checkpoint = args.resume_from_checkpoint
         self.checkpoint_path = args.checkpoint_path
@@ -188,9 +109,6 @@ class TrainerWrapper:
         parser.add_argument("--numerator_degree", type=int, default=4)
         parser.add_argument("--denominator_degree", type=int, default=3)
 
-        
-        parser.add_argument("--cluster_size", type=int, default=1)
-        parser.add_argument("--cluster_temperature", type=float, default=0.01)
         parser.add_argument("--insert_different_weights", action="store_true")
         parser.add_argument("--bias", action="store_true")
         parser.add_argument("--v_proj", action="store_true")
@@ -202,28 +120,10 @@ class TrainerWrapper:
         parser.add_argument("--n_head", type=int, default=12)
         parser.add_argument("--n_inner", type=int, default=4*768)
         parser.add_argument("--gate_coeff", type=float, default=None)
-    
-    def freeze_modules(self, module, args, parent_name=""):
-        for name, child in module.named_children():
-            if parent_name + '.' + name in args.modules_to_freeze or 'all' in args.modules_to_freeze:
-                for name, param in child.named_parameters():
-                    if 'numerator' in name:
-                        # Define a hook to zero out gradients for specific portion
-                        def hook_fn(grad):
-                            grad[..., 1] = 0  # Zero out the gradients for the column you want to freeze
-                            return grad
-                        # Register the hook to the parameter's backward pass
-                        param.register_hook(hook_fn)
-                    elif hasattr(param, 'requires_grad'):
-                        param.requires_grad = False
-            else:
-                self.freeze_modules(child, args, name)
+        parser.add_argument("--mlm", action="store_true")
     
     
     def insert_weights(self, args):
-        if self.print_timestamps:
-            print("BEFORE WEIGHT INSERTION:", datetime.datetime.now(), flush=True)
-            self.times["before_weights"] = time.time()
         if 'safetensor' in args.checkpoint_path:
             checkpoint_state_dict = safetensors.torch.load_file(args.checkpoint_path, device='cuda' if torch.cuda.is_available() else 'cpu')
         elif '.' not in args.checkpoint_path:
@@ -236,7 +136,7 @@ class TrainerWrapper:
         elif args.custom_module == "dense_rational":
             checkpoint_state_dict = swap_dense_state_dict(strip_state_dict_prefix(checkpoint_state_dict), strip_state_dict_prefix(self.model.state_dict()), args)
         elif args.custom_module == "meta_dense_rational":
-            checkpoint_state_dict = swap_meta_state_dict(strip_state_dict_prefix(checkpoint_state_dict), strip_state_dict_prefix(self.model.state_dict()), args)
+            checkpoint_state_dict = swap_gpt2_meta_state_dict(strip_state_dict_prefix(checkpoint_state_dict), strip_state_dict_prefix(self.model.state_dict()), args)
         
         missing_keys, unexpected_keys = self.model.load_state_dict(add_prefix_to_state_dict(checkpoint_state_dict), strict=False)
     
@@ -244,63 +144,30 @@ class TrainerWrapper:
             print("Missing keys:", missing_keys)
         if unexpected_keys:
             print("Unexpected keys:", unexpected_keys)
-
-        if args.cluster_size > 1:
-            cluster_rational_linear(self.model, args.cluster_size)
-        if self.print_timestamps:
-            print("AFTER WEIGHT INSERTION:", datetime.datetime.now(), flush=True)
-            self.times["after_weights"] = time.time()
         
 
     def build_config_and_checkpoint(self, args):
-        if args.use_pretrained:
-            print("LOADING WEIGHTS FROM GPT2LMHeadModel.from_pretrained('gpt2')")
-            pretrained_model = GPT2LMHeadModel.from_pretrained("gpt2")
-            config = pretrained_model.config
-            checkpoint_state_dict = strip_state_dict_prefix(pretrained_model.state_dict())
-            source = "pretrained"
-        elif args.swap_from_path is not None:
-            print(f"SWAPPING STATE_DICT FROM {args.swap_from_path}")
-            checkpoint_state_dict = safetensors.torch.load_file(
-                os.path.join(args.swap_from_path, "model.safetensors"),
-                device="cuda" if torch.cuda.is_available() else "cpu",
-            )
-            with open(os.path.join(args.swap_from_path, "config.json"), "r") as f:
-                checkpoint_config = json.load(f)
-
-            config = GPT2Config.from_pretrained(args.swap_from_path)
-            source = "swap_from_path"
+        if 'gpt' in args.model_name.lower():
+            config_class, pretrained_model_class = GPT2Config, GPT2LMHeadModel
+        elif 'bert' in args.model_name.lower():
+            config_class, pretrained_model_class = RobertaConfig, RobertaForMaskedLM
         else:
-            print("NOT USING PRETRAINED WEIGHTS - INITIALIZING FROM SCRATCH")
-            config = GPT2Config(
-                n_layer=args.n_layer,
-                n_embd=args.n_embd,
-                n_head=args.n_head,
-                n_inner=args.n_inner,
-            )
-            checkpoint_state_dict = None
-            source = "scratch"
+            raise NotImplementedError
+        config, checkpoint_state_dict, source = build_config_checkpoint(args, config_class=config_class, pretrained_model_class=pretrained_model_class)
 
         return config, checkpoint_state_dict, source
 
 
     def build_model_for_layer_type(self, config, args):
-        if args.layer_type == "kan":
-            config.numerator_degree = args.numerator_degree
-            config.denominator_degree = args.denominator_degree
-            config.gate_coeff = args.gate_coeff
-            config.bias = args.bias
-            model = GPT2LMHeadModelWithMetaRKAN(config)
-            load_meta_learners(model, args)
-        elif args.layer_type == "reduced":
-            config.numerator_degree = args.numerator_degree
-            config.denominator_degree = args.denominator_degree
-            config.v_proj = args.v_proj
-            config.bias = args.bias
-            model = GPT2LMHeadModelWithReducedRat(config)
+        if 'gpt' in args.model_name.lower():
+            model_class = GPT2LMHeadModelWithMetaRKAN if args.layer_type == "kan" else GPT2LMHeadModelWithReducedRat if args.layer_type == "reduced" else GPT2LMHeadModel
+            load_meta_learner_func = load_gpt2_meta_learners
+        elif 'bert' in args.model_name.lower():
+            model_class = RobertaMetaRKANForMaskedLM if args.layer_type == "kan" else RobertaForMaskedLM
+            load_meta_learner_func = load_roberta_meta_learners
         else:
-            model = GPT2LMHeadModel(config)
-
+            raise NotImplementedError
+        model = build_model_for_layer_type(config, args, model_class, load_meta_learner_func)
         return model
 
 
@@ -318,7 +185,7 @@ class TrainerWrapper:
         # We have a checkpoint
         if args.layer_type == "kan":
             # KAN-specific state-dict surgery
-            checkpoint_state_dict = swap_meta_state_dict(
+            checkpoint_state_dict = swap_gpt2_meta_state_dict(
                 checkpoint_state_dict,
                 strip_state_dict_prefix(model.state_dict()),
                 args,
@@ -362,27 +229,21 @@ class TrainerWrapper:
    
 
     def load_model(self, args):
-        if self.print_timestamps:
-            print("BEFORE MODEL LOAD:", datetime.datetime.now(), flush=True)
-            self.times["before_model"] = time.time()
         config, checkpoint_state_dict, source = self.build_config_and_checkpoint(args)
         self.model = self.build_model_for_layer_type(config, args)
         self.load_or_init_weights(self.model, checkpoint_state_dict, args, source)
         # self.register_grad_divisors(self.model, args)
         print(self.model, flush=True)
-        if self.print_timestamps:
-            print("AFTER MODEL LOAD:", datetime.datetime.now(), flush=True)
-            self.times["after_model"] = time.time()
     
     def load_dataset(self, args):
-        if self.print_timestamps:
-            print("BEFORE DATASET LOAD:", datetime.datetime.now(), flush=True)
-            self.times["before_data"] = time.time()
         train_dataset = load_dataset(args.train_set, args.train_subset, split="train")
         validation_dataset = load_dataset(args.train_set, args.train_subset, split="validation[:1000]")
         test_dataset = load_dataset(args.train_set, args.train_subset, split="test")
-        tokenizer = GPT2Tokenizer.from_pretrained("gpt2")
-        tokenizer.add_special_tokens({'pad_token': '[PAD]'})
+        if 'gpt' in args.model_name:
+            tokenizer = GPT2Tokenizer.from_pretrained("gpt2")
+            tokenizer.add_special_tokens({'pad_token': '[PAD]'})
+        elif 'bert' in args.model_name:
+            tokenizer = RobertaTokenizer.from_pretrained("FacebookAI/roberta-base")
         self.model.resize_token_embeddings(len(tokenizer))
 
         def tokenize_function(examples):
@@ -399,16 +260,10 @@ class TrainerWrapper:
         self.eval_dataset = tokenized_validation
         self.test_dataset = tokenized_eval
 
-        self.datacollator = DataCollatorForLanguageModeling(tokenizer=self.tokenizer, mlm=False)
-        if self.print_timestamps:
-            print("AFTER DATASET LOAD:", datetime.datetime.now(), flush=True)
-            self.times["after_data"] = time.time()
+        self.datacollator = DataCollatorForLanguageModeling(tokenizer=self.tokenizer, mlm=args.mlm)
 
     
     def initialize_trainer(self, args):
-        if self.print_timestamps:
-            print("BEFORE TRAINER INITIALIZATION:", datetime.datetime.now(), flush=True)
-            self.times["before_trainer"] = time.time()
         def compute_metrics(eval_pred):
                 logits, labels = eval_pred.predictions, eval_pred.label_ids
 
@@ -471,11 +326,8 @@ class TrainerWrapper:
             eval_on_start=args.eval_on_start
         )
 
-        trainer_callbacks=[temperatureSchedulerCallback()] if args.custom_module == "sampled_linear" else []
-        trainer_callbacks.append(StepTimerCallback(count_tokens=True, print_every=100))
-
         # Initialize the trainer
-        self.trainer = FlushTrainer(
+        self.trainer = Trainer(
             model=self.model,
             args=training_args,
             train_dataset=self.train_dataset,
@@ -483,12 +335,7 @@ class TrainerWrapper:
             tokenizer=self.tokenizer,
             data_collator=self.datacollator,
             compute_metrics=compute_metrics,
-            callbacks=trainer_callbacks
         )
-        
-        if self.print_timestamps:
-            print("AFTER TRAINER INITIALIZATION:", datetime.datetime.now(), flush=True)
-            self.times["after_trainer"] = time.time()
     
     def check_metalearner_params(self):
         print("Logging L2 sums of meta-learner weights")
@@ -499,9 +346,6 @@ class TrainerWrapper:
             print(f"h[{i}].mlp.c_fc: {get_pnorm(c_fc_ml, 'weight')}")
 
     def train(self):
-        if self.print_timestamps:
-            print("CALLING TRAINER.TRAIN():", datetime.datetime.now(), flush=True)
-            self.times["train_start"] = time.time()
         checkpoint = self.resume_from_checkpoint
         if type(self.checkpoint_path) == str:
             checkpoint = self.checkpoint_path # prioritize specified path over boolean switch
@@ -509,9 +353,6 @@ class TrainerWrapper:
         elif checkpoint:
             print(f"Loading last saved checkpoint from {self.output_dir}")
         self.trainer.train(resume_from_checkpoint=checkpoint)
-        if self.print_timestamps:
-            print("TRAINER.TRAIN() DONE:", datetime.datetime.now(), flush=True)
-            self.times["train_finish"] = time.time()
 
     def evaluate(self):
         results = self.trainer.evaluate()

@@ -2,80 +2,11 @@ from torch.nn import functional as F
 import torch
 import torch.nn as nn
 import math
-from .kernels.rational_func_m4_n3_flash import RationalTriton_m4_n3
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.models.gpt2.modeling_gpt2 import GPT2Model, GPT2Block, GPT2MLP, GPT2LMHeadModel, GPT2PreTrainedModel, GPT2Attention
 from transformers.activations import ACT2FN
-from .meta_learner import MetaLearner
+from models.layers import MetaRationalLinearDense
 import os
-
-class MetaRationalLinearDense(torch.nn.Module):
-    def __init__(
-            self,
-            out_features,
-            in_features,
-            m=4,
-            n=3,
-            d=32,
-            bias=True,
-            gate_coeff=0.1
-    ):
-        super(MetaRationalLinearDense, self).__init__()
-        self.in_features = in_features
-        self.out_features = out_features
-
-        self.params = self.in_features * self.out_features
-
-        self.meta_learner = MetaLearner(gate_coeff=gate_coeff)
-        self.z = torch.nn.Parameter(
-            torch.empty(in_features*out_features, 1)
-        )
-
-        self.is_bias = bias
-        if self.is_bias:
-            self.bias = torch.nn.Parameter(
-                torch.zeros(self.out_features)
-            )
-        
-        # self.indices = torch.arange(self.params).view(self.out_features, self.in_features)
-        self.register_buffer("indices", torch.arange(self.params).view(self.out_features, self.in_features), persistent=False)
-        self.custom_xavier_normal(self.z, self.in_features, self.out_features, gain=0.5) # changed to initialize all of z
-
-        self.n = n
-        self.m = m
-        self.d = d
-        if m == 4 and n == 3:
-            self.rational = RationalTriton_m4_n3.apply
-        elif m == 3 and n == 2:
-            self.rational = RationalTriton_m3_n2.apply
-        elif m == 2 and n == 0:
-            self.rational = RationalTriton_m2.apply
-        else:
-            raise NotImplementedError
-
-    def custom_xavier_normal(self, tensor, fan_in, fan_out, gain=1):
-        std = gain*math.sqrt(2.0 / (fan_in + fan_out))
-        with torch.no_grad():
-            return tensor.normal_(0, std)
-        
-    def custom_xavier_uniform(self, tensor, fan_in, fan_out, gain=1):
-        a = gain*math.sqrt(6.0 / (fan_in + fan_out))
-        with torch.no_grad():
-            return tensor.uniform_(-a, a)
-    
-    def forward(self, x):
-        coefficients = self.meta_learner(self.z)
-        if self.n > 0:
-            x = self.rational(
-                x, coefficients[:,0:self.m][self.indices].contiguous(),
-                coefficients[:,self.m:self.m+self.n][self.indices].contiguous()
-            )
-        else:
-            x = self.rational(x, coefficients[self.indices].contiguous())
-        if self.is_bias:
-            x = x + self.bias
-
-        return x
 
 
 class GPT2MetaRKAN(GPT2MLP):
@@ -141,7 +72,7 @@ class GPT2LMHeadModelWithMetaRKAN(GPT2LMHeadModel):
         self.post_init()
 
 
-def swap_meta_state_dict(state_dict, new_model_state_dict, args):
+def swap_gpt2_meta_state_dict(state_dict, new_model_state_dict, args):
     for key in state_dict.keys():
         if key.replace('transformer.', '') in new_model_state_dict.keys():
             new_model_state_dict[key.replace('transformer.', '')] = state_dict[key]
@@ -166,7 +97,7 @@ def swap_meta_state_dict(state_dict, new_model_state_dict, args):
     return new_model_state_dict
 
 
-def load_meta_learners(model, args):
+def load_gpt2_meta_learners(model, args):
     if args.meta_learner_path is None:
         print("Not loading meta_learners", flush=True)
     elif os.path.isdir(args.meta_learner_path):
