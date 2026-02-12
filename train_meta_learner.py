@@ -9,7 +9,6 @@ from random import sample
 from models.meta_learner import MetaLearner
 import safetensors.torch
 from models.gpt2_rMetaKAN import GPT2LMHeadModelWithMetaRKAN
-from models.gpt2_rRational import GPT2LMHeadModelWithReducedRat
 from models.roberta_rMetaKAN import RobertaMetaRKANForMaskedLM
 
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -32,7 +31,7 @@ parser_train.add_argument("--batch_size", type=int, default=128)
 parser_train.add_argument("--dataset_size", type=int, default=4096)
 parser_train.add_argument("--epochs", type=int, default=32)
 parser_train.add_argument("--source_path", type=str, default=None) # If default,, use GPT2LMHeadModel.from_pretrained('gpt')
-parser_train.add_argument("--layer_type", type=str, default="reduced")
+parser_train.add_argument("--layer_type", type=str, default="mlp")
 parser_train.add_argument("--model_name", type=str, default="gpt2")
 
 args = parser.parse_args(sys.argv[1:])
@@ -49,8 +48,6 @@ if mode == 1:
         else:
             if args.layer_type == "kan":
                 source_model = GPT2LMHeadModelWithMetaRKAN.from_pretrained(args.source_path) 
-            elif args.layer_type == "reduced":
-                source_model = GPT2LMHeadModelWithReducedRat.from_pretrained(args.source_path)
             elif args.layer_type == "mlp":
                 source_model = GPT2LMHeadModel.from_pretrained(args.source_path)
             else:

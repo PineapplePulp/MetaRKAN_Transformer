@@ -61,14 +61,27 @@ class RobertaMetaRKANForMaskedLM(RobertaForMaskedLM):
         self.post_init()
 
 
+def swap_roberta_meta_state_dict(state_dict, new_model_state_dict, args):
+    for key in state_dict.keys():
+        if key in new_model_state_dict.keys():
+            new_model_state_dict[key] = state_dict[key]
+            continue
+        
+        for module in args.modules_to_include:
+            if module in key or 'all' in args.modules_to_include:
+                if 'weight' in key:
+                    key = key.replace('.weight', '')
+                    new_model_state_dict[key + '.z'] = state_dict[key + '.weight'].transpose(0,1).flatten().contiguous()[:, None]
+    return new_model_state_dict
+
 def load_roberta_meta_learners(model, args):
     if args.meta_learner_path is None:
         print("Not loading meta_learners", flush=True)
     elif os.path.isdir(args.meta_learner_path):
-        for i in range(len(model.transformer.h)):
-            model.transformer.h[i].mlp.c_proj.meta_learner.load_state_dict(torch.load(os.path.join(args.meta_learner_path, f"transformer.h.{i}.mlp.c_proj.weight.META_LEARNER_STATE_DICT.pt")))
-            model.transformer.h[i].mlp.c_fc.meta_learner.load_state_dict(torch.load(os.path.join(args.meta_learner_path, f"transformer.h.{i}.mlp.c_fc.weight.META_LEARNER_STATE_DICT.pt")))
+        for i in range(len(model.roberta.encoder.layer)):
+            model.roberta.encoder.layer[i].output.dense.meta_learner.load_state_dict(torch.load(os.path.join(args.meta_learner_path, f"roberta.encoder.layer.{i}.output.dense.weight.META_LEARNER_STATE_DICT.pt")))
+            model.roberta.encoder.layer[i].intermediate.dense.meta_learner.load_state_dict(torch.load(os.path.join(args.meta_learner_path, f"roberta.encoder.layer.{i}.intermediate.dense.weight.META_LEARNER_STATE_DICT.pt")))
     else:
-        for i in range(len(model.transformer.h)):
-            model.transformer.h[i].mlp.c_proj.meta_learner.load_state_dict(torch.load(args.meta_learner_path))
-            model.transformer.h[i].mlp.c_fc.meta_learner.load_state_dict(torch.load(args.meta_learner_path))
+        for i in range(len(model.roberta.encoder.layer)):
+            model.roberta.encoder.layer[i].output.dense.meta_learner.meta_learner.load_state_dict(torch.load(args.meta_learner_path))
+            model.roberta.encoder.layer[i].intermediate.dense.meta_learner.load_state_dict(torch.load(args.meta_learner_path))

@@ -1,12 +1,11 @@
 from transformers import TrainingArguments, Trainer, AutoModel, DataCollatorForLanguageModeling
 import safetensors.torch
 from models.gpt2_rMetaKAN import GPT2LMHeadModelWithMetaRKAN, get_pnorm, load_gpt2_meta_learners, swap_gpt2_meta_state_dict
-from models.gpt2_rRational import GPT2LMHeadModelWithReducedRat, swap_reduced_state_dict, initialize_reducedrat_layers
-from models.roberta_rMetaKAN import RobertaMetaRKANForMaskedLM, load_roberta_meta_learners
+from models.roberta_rMetaKAN import RobertaMetaRKANForMaskedLM, load_roberta_meta_learners, swap_roberta_meta_state_dict
 from transformers import GPT2LMHeadModel, GPT2Config, GPT2Tokenizer
 from transformers import RobertaConfig, RobertaForMaskedLM, RobertaTokenizer
 from datasets import load_dataset
-from utils import strip_state_dict_prefix, add_prefix_to_state_dict, build_config_checkpoint, build_model_for_layer_type, freeze_modules
+from utils import build_config_checkpoint, build_model_for_layer_type
 import torch
 import torch.nn.functional as F
 import sys
@@ -72,7 +71,7 @@ class TrainerWrapper:
         parser.add_argument("--swap_from_path", type=str, default=None)
         parser.add_argument("--output_dir", type=str, default="./results", help="Output directory")
         parser.add_argument("--logging_dir", type=str, default="./logs", help="Logging directory")
-        parser.add_argument("--layer_type", type=str, default="mlp", choices=["mlp", "kan", "reduced"])
+        parser.add_argument("--layer_type", type=str, default="mlp", choices=["mlp", "kan"])
         
         parser.add_argument("--learning_rate", type=float, default=5e-5, help="Learning rate")
         parser.add_argument("--per_device_train_batch_size", type=int, default=1, help="Batch size")
@@ -121,29 +120,6 @@ class TrainerWrapper:
         parser.add_argument("--n_inner", type=int, default=4*768)
         parser.add_argument("--gate_coeff", type=float, default=None)
         parser.add_argument("--mlm", action="store_true")
-    
-    
-    def insert_weights(self, args):
-        if 'safetensor' in args.checkpoint_path:
-            checkpoint_state_dict = safetensors.torch.load_file(args.checkpoint_path, device='cuda' if torch.cuda.is_available() else 'cpu')
-        elif '.' not in args.checkpoint_path:
-            checkpoint_state_dict = AutoModel.from_pretrained(args.checkpoint_path).state_dict()
-        else:
-            checkpoint_state_dict = torch.load(args.checkpoint_path, map_location='cuda' if torch.cuda.is_available() else 'cpu')
-        
-        if args.custom_module == "reduced_rational" :
-            checkpoint_state_dict = swap_reduced_state_dict(strip_state_dict_prefix(checkpoint_state_dict), strip_state_dict_prefix(self.model.state_dict()), args)
-        elif args.custom_module == "dense_rational":
-            checkpoint_state_dict = swap_dense_state_dict(strip_state_dict_prefix(checkpoint_state_dict), strip_state_dict_prefix(self.model.state_dict()), args)
-        elif args.custom_module == "meta_dense_rational":
-            checkpoint_state_dict = swap_gpt2_meta_state_dict(strip_state_dict_prefix(checkpoint_state_dict), strip_state_dict_prefix(self.model.state_dict()), args)
-        
-        missing_keys, unexpected_keys = self.model.load_state_dict(add_prefix_to_state_dict(checkpoint_state_dict), strict=False)
-    
-        if missing_keys:
-            print("Missing keys:", missing_keys)
-        if unexpected_keys:
-            print("Unexpected keys:", unexpected_keys)
         
 
     def build_config_and_checkpoint(self, args):
@@ -160,7 +136,7 @@ class TrainerWrapper:
 
     def build_model_for_layer_type(self, config, args):
         if 'gpt' in args.model_name.lower():
-            model_class = GPT2LMHeadModelWithMetaRKAN if args.layer_type == "kan" else GPT2LMHeadModelWithReducedRat if args.layer_type == "reduced" else GPT2LMHeadModel
+            model_class = GPT2LMHeadModelWithMetaRKAN if args.layer_type == "kan" else GPT2LMHeadModel
             load_meta_learner_func = load_gpt2_meta_learners
         elif 'bert' in args.model_name.lower():
             model_class = RobertaMetaRKANForMaskedLM if args.layer_type == "kan" else RobertaForMaskedLM
@@ -178,38 +154,29 @@ class TrainerWrapper:
         if checkpoint_state_dict is None:
             # Fresh init
             model.init_weights()
-            if args.layer_type == "reduced":
-                initialize_reducedrat_layers(model)
             return
+
+        if 'gpt' in args.model_name:
+            swap_func = swap_gpt2_meta_state_dict
+        elif 'bert' in args.model_name:
+            swap_func = swap_roberta_meta_state_dict
+        else:
+            raise NotImplementedError
 
         # We have a checkpoint
         if args.layer_type == "kan":
             # KAN-specific state-dict surgery
-            checkpoint_state_dict = swap_gpt2_meta_state_dict(
+            checkpoint_state_dict = swap_func(
                 checkpoint_state_dict,
-                strip_state_dict_prefix(model.state_dict()),
+                model.state_dict(),
                 args,
             )
             missing_keys, unexpected_keys = model.load_state_dict(
-                add_prefix_to_state_dict(checkpoint_state_dict),
+                checkpoint_state_dict,
                 strict=False,
             )
             # print("Checking metalearner params after loading state dict")
             # self.check_metalearner_params()
-            if missing_keys:
-                print("Missing keys:", missing_keys)
-            if unexpected_keys:
-                print("Unexpected keys:", unexpected_keys)
-        elif args.layer_type == "reduced":
-            checkpoint_state_dict = swap_reduced_state_dict(
-                checkpoint_state_dict,
-                strip_state_dict_prefix(model.state_dict()),
-                args,
-            )
-            missing_keys, unexpected_keys = model.load_state_dict(
-                add_prefix_to_state_dict(checkpoint_state_dict),
-                strict=False,
-            )
             if missing_keys:
                 print("Missing keys:", missing_keys)
             if unexpected_keys:
@@ -229,10 +196,15 @@ class TrainerWrapper:
    
 
     def load_model(self, args):
+        # Loads the initial model
         config, checkpoint_state_dict, source = self.build_config_and_checkpoint(args)
+
+        # Creates the new model
         self.model = self.build_model_for_layer_type(config, args)
+
+        # Inserts weights checkpoint into new model
         self.load_or_init_weights(self.model, checkpoint_state_dict, args, source)
-        # self.register_grad_divisors(self.model, args)
+
         print(self.model, flush=True)
     
     def load_dataset(self, args):

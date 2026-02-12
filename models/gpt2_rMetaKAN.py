@@ -74,26 +74,15 @@ class GPT2LMHeadModelWithMetaRKAN(GPT2LMHeadModel):
 
 def swap_gpt2_meta_state_dict(state_dict, new_model_state_dict, args):
     for key in state_dict.keys():
-        if key.replace('transformer.', '') in new_model_state_dict.keys():
-            new_model_state_dict[key.replace('transformer.', '')] = state_dict[key]
+        if key in new_model_state_dict.keys():
+            new_model_state_dict[key] = state_dict[key]
             continue
 
         for module in args.modules_to_include:
             if module in key or 'all' in args.modules_to_include:
                 if 'weight' in key:
                     key = key.replace('.weight', '')
-                    new_model_state_dict[key.replace('transformer.', '') + '.z'] = state_dict[key + '.weight'].transpose(0,1).flatten().contiguous()[:, None]
-                    if args.meta_learner_path == None:
-                        new_model_key = key + '.meta_learner.layers.0.weight'
-                        new_weight = torch.zeros_like(new_model_state_dict[new_model_key.replace('transformer.', '')])
-                        torch.nn.init.xavier_normal_(new_weight, gain=1)
-                        new_weight[0] = abs(new_weight[0])
-                        new_weight[1] = -abs(new_weight[1])
-                        new_model_state_dict[new_model_key.replace('transformer.', '')] = new_weight
-                        new_model_key = key + '.meta_learner.layers.2.weight'
-                        new_model_state_dict[new_model_key.replace('transformer.', '')] = torch.zeros_like(new_model_state_dict[new_model_key.replace('transformer.', '')])
-                        new_model_state_dict[new_model_key.replace('transformer.', '')][1][0] = 1/abs(new_weight[0])
-                        new_model_state_dict[new_model_key.replace('transformer.', '')][1][1] = -1/abs(new_weight[1])
+                    new_model_state_dict[key + '.z'] = state_dict[key + '.weight'].transpose(0,1).flatten().contiguous()[:, None]
     return new_model_state_dict
 
 

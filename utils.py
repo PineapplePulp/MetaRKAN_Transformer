@@ -93,12 +93,6 @@ def build_model_for_layer_type(config, args, model_class, metalearner_load_func)
         config.bias = args.bias
         model = model_class(config)
         metalearner_load_func(model, args)
-    elif args.layer_type == "reduced":
-        config.numerator_degree = args.numerator_degree
-        config.denominator_degree = args.denominator_degree
-        config.v_proj = args.v_proj
-        config.bias = args.bias
-        model = model_class(config)
     else:
         model = model_class(config)
     return model
