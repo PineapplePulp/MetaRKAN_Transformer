@@ -1,4 +1,5 @@
 from transformers import TrainingArguments, Trainer, AutoModel, DataCollatorForLanguageModeling
+from trainer import BarebonesTrainer
 import safetensors.torch
 from models.gpt2_rMetaKAN import GPT2LMHeadModelWithMetaRKAN, get_pnorm, load_gpt2_meta_learners, swap_gpt2_meta_state_dict
 from models.roberta_rMetaKAN import RobertaMetaRKANForMaskedLM, load_roberta_meta_learners, swap_roberta_meta_state_dict
@@ -10,48 +11,6 @@ import torch
 import torch.nn.functional as F
 import sys
 import time
-
-# STOP_REQUESTED = False
-
-class GradNormTrainer(Trainer):
-    def training_step(self, model, inputs, num_items_in_batch) -> torch.Tensor:
-        """
-        1) do the normal forward+backward (but *not* optimizer.step/zero_grad)
-        2) grab all of the .grad’s off of model.parameters()
-        3) compute norms
-        4) call self.log(...) so that Trainer will tensorboard/wandb/log them
-        5) return the loss (Trainer will still do optimizer.step & zero_grad & logging on its own schedule)
-        """
-        # 1) do forward + backward
-        loss = super().training_step(model, inputs, num_items_in_batch)
-
-        # 2) collect all gradients
-        grads = [p.grad.detach() for p in model.parameters() if p.grad is not None]
-        if len(grads) == 0:
-            # maybe nothing to do
-            return loss
-
-        # 3) compute the total norm
-        total_norm = torch.norm(torch.stack([g.norm(2) for g in grads])).cpu().item()
-
-        # 4) log it
-        #   on_step=True means it will appear in the step-wise logs
-        #   on_epoch=False so it won’t be averaged into epoch logs
-
-        # 5) (optionally) also log *per-parameter* norms
-        for name, p in model.named_parameters():
-            if p.grad is not None:
-                gn = p.grad.detach().norm(2).cpu().item()
-                # prefixing with grad_norm/ per-param
-                print(f"grad_norm/{name}", gn)
-
-        return loss
-    
-    
-    def log(self, logs, start_time=None):
-        super().log(logs, start_time)
-        sys.stdout.flush()
-        sys.stderr.flush()
 
 
 class TrainerWrapper:
@@ -223,9 +182,9 @@ class TrainerWrapper:
         
         self.tokenizer = tokenizer
         # Tokenize Datasets
-        tokenized_train = train_dataset.map(tokenize_function, batched=True)
-        tokenized_validation = validation_dataset.map(tokenize_function, batched=True)
-        tokenized_eval = test_dataset.map(tokenize_function, batched=True) 
+        tokenized_train = train_dataset.map(tokenize_function, batched=True, remove_columns=["text"])
+        tokenized_validation = validation_dataset.map(tokenize_function, batched=True, remove_columns=["text"])
+        tokenized_eval = test_dataset.map(tokenize_function, batched=True, remove_columns=["text"]) 
 
         # Set Datasets
         self.train_dataset = tokenized_train
@@ -299,9 +258,9 @@ class TrainerWrapper:
         )
 
         # Initialize the trainer
-        self.trainer = Trainer(
+        self.trainer = BarebonesTrainer(
             model=self.model,
-            args=training_args,
+            training_args=training_args,
             train_dataset=self.train_dataset,
             eval_dataset=self.eval_dataset,
             tokenizer=self.tokenizer,
@@ -324,7 +283,7 @@ class TrainerWrapper:
             print(f"Loading checkpoint from {checkpoint}")
         elif checkpoint:
             print(f"Loading last saved checkpoint from {self.output_dir}")
-        self.trainer.train(resume_from_checkpoint=checkpoint)
+        self.trainer.train()
 
     def evaluate(self):
         results = self.trainer.evaluate()
