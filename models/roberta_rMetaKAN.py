@@ -83,5 +83,5 @@ def load_roberta_meta_learners(model, args):
             model.roberta.encoder.layer[i].intermediate.dense.meta_learner.load_state_dict(torch.load(os.path.join(args.meta_learner_path, f"roberta.encoder.layer.{i}.intermediate.dense.weight.META_LEARNER_STATE_DICT.pt")))
     else:
         for i in range(len(model.roberta.encoder.layer)):
-            model.roberta.encoder.layer[i].output.dense.meta_learner.meta_learner.load_state_dict(torch.load(args.meta_learner_path))
+            model.roberta.encoder.layer[i].output.dense.meta_learner.load_state_dict(torch.load(args.meta_learner_path))
             model.roberta.encoder.layer[i].intermediate.dense.meta_learner.load_state_dict(torch.load(args.meta_learner_path))

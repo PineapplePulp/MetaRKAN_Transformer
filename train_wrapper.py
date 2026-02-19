@@ -31,6 +31,7 @@ class TrainerWrapper:
         parser.add_argument("--output_dir", type=str, default="./results", help="Output directory")
         parser.add_argument("--logging_dir", type=str, default="./logs", help="Logging directory")
         parser.add_argument("--layer_type", type=str, default="mlp", choices=["mlp", "kan"])
+        parser.add_argument("--run_name", type=str, default="None")
         
         parser.add_argument("--learning_rate", type=float, default=5e-5, help="Learning rate")
         parser.add_argument("--per_device_train_batch_size", type=int, default=1, help="Batch size")
@@ -254,20 +255,22 @@ class TrainerWrapper:
             logging_first_step=True,  # Log the first step
             log_level="info",  # Set the logging level
             log_level_replica="info",  # Set the logging level for replicas
-            eval_on_start=args.eval_on_start
+            eval_on_start=args.eval_on_start,
+            report_to=["wandb"],
+            run_name=args.run_name
         )
 
         # Initialize the trainer
-        self.trainer = BarebonesTrainer(
+        self.trainer = Trainer(
             model=self.model,
-            training_args=training_args,
+            args=training_args,
             train_dataset=self.train_dataset,
             eval_dataset=self.eval_dataset,
             tokenizer=self.tokenizer,
             data_collator=self.datacollator,
             compute_metrics=compute_metrics,
         )
-    
+
     def check_metalearner_params(self):
         print("Logging L2 sums of meta-learner weights")
         for i in range(len(self.model.transformer.h)):
