@@ -20,13 +20,13 @@ torch.set_printoptions(precision=10)
 print("Printing arguments", flush=True)
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--save_path", type=str, default="")
-parser.add_argument("--gate_coeff", type=float, default=None)
 subparsers = parser.add_subparsers(help="subcommand help")
 parser_manual = subparsers.add_parser("manual", help="Sets meta-learners to be the identity function on output[1], zero otherwise")
 parser_train = subparsers.add_parser("train", help="Trains the meta-learner to be the identity function  on output[1], zero otherwise, using GPT2 weights to build a training set")
 
 # training args
+parser.add_argument("--save_path", type=str, default="")
+parser.add_argument("--gate_coeff", type=float, default=None)
 parser_train.add_argument("--batch_size", type=int, default=128)
 parser_train.add_argument("--dataset_size", type=int, default=4096)
 parser_train.add_argument("--epochs", type=int, default=32)

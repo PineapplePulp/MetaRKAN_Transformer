@@ -1,5 +1,4 @@
 from transformers import TrainingArguments, Trainer, AutoModel, DataCollatorForLanguageModeling
-from trainer import BarebonesTrainer
 import safetensors.torch
 from models.gpt2_rMetaKAN import GPT2LMHeadModelWithMetaRKAN, get_pnorm, load_gpt2_meta_learners, swap_gpt2_meta_state_dict
 from models.roberta_rMetaKAN import RobertaMetaRKANForMaskedLM, load_roberta_meta_learners, swap_roberta_meta_state_dict
@@ -142,9 +141,6 @@ class TrainerWrapper:
             if unexpected_keys:
                 print("Unexpected keys:", unexpected_keys)
         else:
-            # Non-KAN branch
-            if source == "swap_from_path":
-                raise Exception("Not implemented swap_from_path with MLP yet!")
             missing_keys, unexpected_keys = model.load_state_dict(
                 checkpoint_state_dict,
                 strict=False,
@@ -256,7 +252,7 @@ class TrainerWrapper:
             log_level="info",  # Set the logging level
             log_level_replica="info",  # Set the logging level for replicas
             eval_on_start=args.eval_on_start,
-            report_to=["wandb"],
+            report_to=["none"],
             run_name=args.run_name
         )
 
@@ -286,7 +282,7 @@ class TrainerWrapper:
             print(f"Loading checkpoint from {checkpoint}")
         elif checkpoint:
             print(f"Loading last saved checkpoint from {self.output_dir}")
-        self.trainer.train()
+        self.trainer.train(resume_from_checkpoint=checkpoint)
 
     def evaluate(self):
         results = self.trainer.evaluate()

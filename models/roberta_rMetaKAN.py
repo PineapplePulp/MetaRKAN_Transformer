@@ -9,7 +9,7 @@ import torch
 class RobertaMetaRKANIntermediate(RobertaIntermediate):
     def __init__(self, config):
         super().__init__(config)
-        self.dense = MetaRationalLinearDense(config.hidden_size, config.intermediate_size, m=int(config.numerator_degree), n=int(config.denominator_degree), bias=config.bias, gate_coeff=config.gate_coeff)
+        self.dense = MetaRationalLinearDense(config.intermediate_size, config.hidden_size, m=int(config.numerator_degree), n=int(config.denominator_degree), bias=config.bias, gate_coeff=config.gate_coeff)
 
 
 class RobertaMetaRKANOutput(RobertaOutput):
@@ -71,7 +71,7 @@ def swap_roberta_meta_state_dict(state_dict, new_model_state_dict, args):
             if module in key or 'all' in args.modules_to_include:
                 if 'weight' in key:
                     key = key.replace('.weight', '')
-                    new_model_state_dict[key + '.z'] = state_dict[key + '.weight'].transpose(0,1).flatten().contiguous()[:, None]
+                    new_model_state_dict[key + '.z'] = state_dict[key + '.weight'].flatten().contiguous()[:, None]
     return new_model_state_dict
 
 def load_roberta_meta_learners(model, args):
