@@ -164,7 +164,7 @@ class TrainerWrapper:
         print(self.model, flush=True)
     
     def load_dataset(self, args):
-        train_dataset = load_dataset(args.train_set, args.train_subset, split="train")
+        train_dataset = load_dataset(args.train_set, args.train_subset, split="train[:10000]")
         validation_dataset = load_dataset(args.train_set, args.train_subset, split="validation[:1000]")
         test_dataset = load_dataset(args.train_set, args.train_subset, split="test")
         if 'gpt' in args.model_name:
@@ -252,7 +252,7 @@ class TrainerWrapper:
             log_level="info",  # Set the logging level
             log_level_replica="info",  # Set the logging level for replicas
             eval_on_start=args.eval_on_start,
-            report_to=["none"],
+            report_to=["wandb"],
             run_name=args.run_name
         )
 

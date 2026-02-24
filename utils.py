@@ -73,12 +73,22 @@ def build_config_checkpoint(args, config_class, pretrained_model_class):
         source = "swap_from_path"
     else:
         print("NOT USING PRETRAINED WEIGHTS - INITIALIZING FROM SCRATCH")
-        config = config_class(
-            n_layer=args.n_layer,
-            n_embd=args.n_embd,
-            n_head=args.n_head,
-            n_inner=args.n_inner,
-        )
+        if 'gpt' in args.model_name.lower():
+            config = config_class(
+                n_layer=args.n_layer,
+                n_embd=args.n_embd,
+                n_head=args.n_head,
+                n_inner=args.n_inner,
+            )
+        elif 'bert' in args.model_name.lower():
+            config = config_class(
+                num_hidden_layers=args.n_layer,
+                hidden_size=args.n_embd,
+                num_attention_heads=args.n_head,
+                intermediate_size=args.n_inner,
+            )
+        else:
+            raise NotImplementedError
         checkpoint_state_dict = None
         source = "scratch"
 
