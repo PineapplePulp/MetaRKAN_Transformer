@@ -1,6 +1,6 @@
 
 from models.layers import MetaRationalLinearDense
-from transformers.models.roberta.modeling_roberta import RobertaIntermediate, RobertaOutput, RobertaLayer, RobertaEncoder, RobertaModel, RobertaForMaskedLM
+from transformers.models.roberta.modeling_roberta import RobertaIntermediate, RobertaOutput, RobertaLayer, RobertaEncoder, RobertaModel, RobertaForMaskedLM, RobertaForSequenceClassification
 import torch.nn as nn
 from .meta_learner import MetaLearner
 import os
@@ -45,7 +45,17 @@ class RobertaMetaRKANModel(RobertaModel):
         self.post_init()
 
     
+class RobertaMetaRKANForSequenceClassification(RobertaForSequenceClassification):
 
+    def __init__(self, config):
+        super().__init__(config)
+
+        self.roberta = RobertaMetaRKANModel(config, add_pooling_layer=False)
+
+        # Initialize weights and apply final processing
+        self.post_init()
+        
+        
 class RobertaMetaRKANForMaskedLM(RobertaForMaskedLM):
     _tied_weights_keys = {
         "lm_head.decoder.weight": "roberta.embeddings.word_embeddings.weight",

@@ -3,7 +3,7 @@ import torch
 import torch.nn as nn
 import math
 from transformers.modeling_layers import GradientCheckpointingLayer
-from transformers.models.gpt2.modeling_gpt2 import GPT2Model, GPT2Block, GPT2MLP, GPT2LMHeadModel, GPT2PreTrainedModel, GPT2Attention
+from transformers.models.gpt2.modeling_gpt2 import GPT2Model, GPT2Block, GPT2MLP, GPT2LMHeadModel, GPT2PreTrainedModel, GPT2Attention, GPT2ForSequenceClassification
 from transformers.activations import ACT2FN
 from models.layers import MetaRationalLinearDense
 import os
@@ -58,7 +58,19 @@ class GPT2ModelWithMetaRKAN(GPT2Model):
         self.post_init()
 
 
+
+class GPT2ForSequenceClassificationWithMetaRKAN(GPT2ForSequenceClassification):
+    def __init__(self, config):
+        super().__init__(config)
+        self.num_labels = config.num_labels
+        self.transformer = GPT2ModelWithMetaRKAN(config)
+        self.score = nn.Linear(config.n_embd, self.num_labels, bias=False)
+
+        # Initialize weights and apply final processing
+        self.post_init()
+        
 class GPT2LMHeadModelWithMetaRKAN(GPT2LMHeadModel):
+    _tied_weights_keys = {"lm_head.weight": "transformer.wte.weight"}
     def __init__(self, config):
         super().__init__(config)
         self.transformer = GPT2ModelWithMetaRKAN(config)

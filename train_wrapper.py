@@ -8,15 +8,12 @@ from datasets import load_dataset
 from utils import build_config_checkpoint, build_model_for_layer_type
 import torch
 import torch.nn.functional as F
-import sys
-import time
+from huggingface_hub import snapshot_download
 
 
 class TrainerWrapper:
     def __init__(self, args):
         torch.manual_seed(seed=args.seed)
-        self.resume_from_checkpoint = args.resume_from_checkpoint
-        self.checkpoint_path = args.checkpoint_path
         self.load_model(args)
         self.load_dataset(args)
         self.initialize_trainer(args)
@@ -24,9 +21,9 @@ class TrainerWrapper:
     @classmethod
     def add_arguments(self, parser):
         parser.add_argument("--model_name", type=str, default="facebook/nllb-200-distilled-600M", help="Model name")
-        parser.add_argument("--checkpoint_path", type=str, default=None, help="The path to the checkpoint")
         parser.add_argument("--meta_learner_path", type=str, default=None, help="The path to the pretrained meta-learners")
         parser.add_argument("--swap_from_path", type=str, default=None)
+        parser.add_argument("--snapshot_download", action="store_true")
         parser.add_argument("--output_dir", type=str, default="./results", help="Output directory")
         parser.add_argument("--logging_dir", type=str, default="./logs", help="Logging directory")
         parser.add_argument("--layer_type", type=str, default="mlp", choices=["mlp", "kan"])
@@ -48,7 +45,6 @@ class TrainerWrapper:
         parser.add_argument("--max_steps", type=int, default=-1, help="Maximum number of steps")
         parser.add_argument("--warmup_steps", type=int, default=0, help="Warmup steps")
         parser.add_argument("--logging_strategy", type=str, default="epoch", help="Loggingn strategy")
-        parser.add_argument("--resume_from_checkpoint", action="store_true", help="Resume from checkpoint")
         parser.add_argument("--metric_for_best_model", type=str, default="loss", help="Metric for best model")
         parser.add_argument("--eval_on_start", action="store_true")
 
@@ -82,6 +78,12 @@ class TrainerWrapper:
         
 
     def build_config_and_checkpoint(self, args):
+        if args.snapshot_download:
+            snapshot_download(
+                repo_id=args.model_name, 
+                local_dir=args.swap_from_path,
+                local_dir_use_symlinks=False  # Set to False to get real files, not links
+            )
         if 'gpt' in args.model_name.lower():
             config_class, pretrained_model_class = GPT2Config, GPT2LMHeadModel
         elif 'bert' in args.model_name.lower():
@@ -165,7 +167,7 @@ class TrainerWrapper:
     
     def load_dataset(self, args):
         train_dataset = load_dataset(args.train_set, args.train_subset, split="train[:10000]")
-        validation_dataset = load_dataset(args.train_set, args.train_subset, split="validation[:1000]")
+        validation_dataset = load_dataset(args.train_set, args.train_subset, split="validation[:100]")
         test_dataset = load_dataset(args.train_set, args.train_subset, split="test")
         if 'gpt' in args.model_name:
             tokenizer = GPT2Tokenizer.from_pretrained("gpt2")
@@ -193,42 +195,55 @@ class TrainerWrapper:
     
     def initialize_trainer(self, args):
         def compute_metrics(eval_pred):
-                logits, labels = eval_pred.predictions, eval_pred.label_ids
+            logits, labels = eval_pred.predictions, eval_pred.label_ids
 
-                # Convert numpy arrays to PyTorch tensors
-                logits = torch.tensor(logits[:, :-1])
-                labels = torch.tensor(labels[:, 1:])
+            # HF models sometimes return a tuple for predictions (e.g., including hidden states)
+            if isinstance(logits, tuple):
+                logits = logits[0]
 
-                # Mask out tokens where label_id is -100 (e.g., padding)
-                mask = labels != -100
-                masked_labels = labels[mask]
-                masked_logits = logits[mask]
+            # 1. Convert to PyTorch tensors unconditionally and ensure correct dtypes
+            logits = torch.tensor(logits, dtype=torch.float32)
+            labels = torch.tensor(labels, dtype=torch.long)
 
-                if masked_labels.numel() == 0:
-                    # If all labels are masked, return default values
-                    return {
-                        "accuracy": 0.0,
-                        "perplexity": float('inf')
-                    }
+            # 2. Shift for normal (Causal) Language Modeling
+            if not args.mlm:
+                # Logits shape: (batch_size, seq_len, vocab_size)
+                # Labels shape: (batch_size, seq_len)
+                # We shift so that logits at step t predict the label at step t+1
+                logits = logits[:, :-1, :].contiguous()
+                labels = labels[:, 1:].contiguous()
 
-                # Compute cross-entropy loss
-                # Note: F.cross_entropy expects logits and targets, and is numerically stable
-                loss = F.cross_entropy(masked_logits, masked_labels, reduction='mean')
+            # 3. Mask out tokens where label_id is -100 (padding/ignored tokens)
+            mask = labels != -100
+            masked_labels = labels[mask]
+            
+            # Applying the mask to logits flattens the batch and seq dimensions
+            # Resulting shape: (num_valid_tokens, vocab_size)
+            masked_logits = logits[mask]
 
-                # Compute perplexity as the exponentiation of the loss
-                perplexity = torch.exp(loss)
-
-                # Compute accuracy
-                with torch.no_grad():
-                    predictions = torch.argmax(masked_logits, dim=1)
-                    correct = (predictions == masked_labels).float()
-                    accuracy = correct.mean()
-
-                # Convert tensors to Python floats for compatibility
+            if masked_labels.numel() == 0:
+                # If all labels are masked, return default values to avoid NaN
                 return {
-                    "accuracy": accuracy.item(),
-                    "perplexity": perplexity.item()
+                    "accuracy": 0.0,
+                    "perplexity": float('inf')
                 }
+
+            # 4. Compute metrics
+            # F.cross_entropy expects (N, C) for logits and (N,) for labels
+            loss = F.cross_entropy(masked_logits, masked_labels, reduction='mean')
+            perplexity = torch.exp(loss)
+
+            with torch.no_grad():
+                # Argmax over the vocab dimension (dim=1)
+                predictions = torch.argmax(masked_logits, dim=1)
+                correct = (predictions == masked_labels).float()
+                accuracy = correct.mean()
+
+            # Convert tensors to Python floats for logging compatibility
+            return {
+                "accuracy": accuracy.item(),
+                "perplexity": perplexity.item()
+            }
 
         # Define training arguments
         training_args = TrainingArguments(
@@ -252,7 +267,7 @@ class TrainerWrapper:
             log_level="info",  # Set the logging level
             log_level_replica="info",  # Set the logging level for replicas
             eval_on_start=args.eval_on_start,
-            report_to=["wandb"],
+            report_to=["none"],
             run_name=args.run_name
         )
 
@@ -276,13 +291,7 @@ class TrainerWrapper:
             print(f"h[{i}].mlp.c_fc: {get_pnorm(c_fc_ml, 'weight')}")
 
     def train(self):
-        checkpoint = self.resume_from_checkpoint
-        if type(self.checkpoint_path) == str:
-            checkpoint = self.checkpoint_path # prioritize specified path over boolean switch
-            print(f"Loading checkpoint from {checkpoint}")
-        elif checkpoint:
-            print(f"Loading last saved checkpoint from {self.output_dir}")
-        self.trainer.train(resume_from_checkpoint=checkpoint)
+        self.trainer.train()
 
     def evaluate(self):
         results = self.trainer.evaluate()

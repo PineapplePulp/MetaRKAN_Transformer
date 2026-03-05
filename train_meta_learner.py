@@ -10,6 +10,8 @@ from models.meta_learner import MetaLearner
 import safetensors.torch
 from models.gpt2_rMetaKAN import GPT2LMHeadModelWithMetaRKAN
 from models.roberta_rMetaKAN import RobertaMetaRKANForMaskedLM
+from huggingface_hub import snapshot_download
+from pathlib import Path
 
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 sys.path.append(os.path.dirname(SCRIPT_DIR))
@@ -27,6 +29,7 @@ parser_train = subparsers.add_parser("train", help="Trains the meta-learner to b
 # training args
 parser.add_argument("--save_path", type=str, default="")
 parser.add_argument("--gate_coeff", type=float, default=None)
+parser.add_argument("--snapshot_download", action="store_true")
 parser_train.add_argument("--batch_size", type=int, default=128)
 parser_train.add_argument("--dataset_size", type=int, default=4096)
 parser_train.add_argument("--epochs", type=int, default=32)
@@ -40,18 +43,23 @@ device = "cuda" if torch.cuda.is_available() else "cpu"
 
 source_model, source_weights = None, {}
 mode = 1 if hasattr(args, "epochs") else 0 # 1 for training, 0 for manual
+if args.snapshot_download:
+    snapshot_download(
+        repo_id=args.model_name, 
+        local_dir=args.source_path,
+        local_dir_use_symlinks=False  # Set to False to get real files, not links
+    )
+Path(args.save_path).mkdir(parents=True, exist_ok=True)
+
 if mode == 1:
     source_model = None
     if 'gpt' in args.model_name:
-        if args.source_path is None:
-            source_model = GPT2LMHeadModel.from_pretrained('gpt2')
+        if args.layer_type == "kan":
+            source_model = GPT2LMHeadModelWithMetaRKAN.from_pretrained(args.source_path) 
+        elif args.layer_type == "mlp":
+            source_model = GPT2LMHeadModel.from_pretrained(args.source_path)
         else:
-            if args.layer_type == "kan":
-                source_model = GPT2LMHeadModelWithMetaRKAN.from_pretrained(args.source_path) 
-            elif args.layer_type == "mlp":
-                source_model = GPT2LMHeadModel.from_pretrained(args.source_path)
-            else:
-                raise Exception("Error: argument layer_type has unrecognized input")
+            raise Exception("Error: argument layer_type has unrecognized input")
             
         print("Weights from GPT2 that were loaded:", flush=True)
         for n, p in source_model.named_parameters():
@@ -59,15 +67,12 @@ if mode == 1:
                 source_weights[n] = p.flatten()
                 print(n, flush=True)
     elif 'bert' in args.model_name:
-        if args.source_path is None:
-            source_model = RobertaForMaskedLM.from_pretrained('gpt2')
+        if args.layer_type == "kan":
+            source_model = RobertaMetaRKANForMaskedLM.from_pretrained(args.source_path) 
+        elif args.layer_type == "mlp":
+            source_model = RobertaForMaskedLM.from_pretrained(args.source_path)
         else:
-            if args.layer_type == "kan":
-                source_model = RobertaMetaRKANForMaskedLM.from_pretrained(args.source_path) 
-            elif args.layer_type == "mlp":
-                source_model = RobertaForMaskedLM.from_pretrained(args.source_path)
-            else:
-                raise Exception("Error: argument layer_type has unrecognized input")
+            raise Exception("Error: argument layer_type has unrecognized input")
             
         print("Weights from GPT2 that were loaded:", flush=True)
         for n, p in source_model.named_parameters():

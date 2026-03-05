@@ -25,44 +25,8 @@ def attention_plot(enc_attention, cross_attention, dec_attention, ):
     #plt.savefig(f'dec_attention_{time.time()}.png')
     plt.close()
 
-def strip_state_dict_prefix(state_dict, prefix='transformer.'):
-    """
-    Strips the specified prefix from keys in the state_dict.
-    
-    Args:
-        state_dict (dict): The state dictionary to modify.
-        prefix (str): The prefix to strip from the keys.
-        
-    Returns:
-        dict: A new state dictionary with the prefix stripped.
-    """
-    return {
-        # if key starts with prefix, drop it; otherwise keep key as-is
-        (k[len(prefix):] if k.startswith(prefix) else k): v
-        for k, v in state_dict.items()
-    }
-
-def add_prefix_to_state_dict(state_dict, prefix='transformer.'):
-    """
-    Adds the specified prefix to keys in the state_dict.
-    
-    Args:
-        state_dict (dict): The state dictionary to modify.
-        prefix (str): The prefix to add to the keys.
-        
-    Returns:
-        dict: A new state dictionary with the prefix added.
-    """
-    return {prefix + k: v for k, v in state_dict.items()}
-
 def build_config_checkpoint(args, config_class, pretrained_model_class):
-    if args.use_pretrained:
-        print("LOADING WEIGHTS FROM GPT2LMHeadModel.from_pretrained('gpt2')")
-        pretrained_model = pretrained_model_class.from_pretrained("gpt2")
-        config = pretrained_model.config
-        checkpoint_state_dict = strip_state_dict_prefix(pretrained_model.state_dict())
-        source = "pretrained"
-    elif args.swap_from_path is not None:
+    if args.swap_from_path is not None:
         print(f"SWAPPING STATE_DICT FROM {args.swap_from_path}")
         checkpoint_state_dict = safetensors.torch.load_file(
             os.path.join(args.swap_from_path, "model.safetensors"),
