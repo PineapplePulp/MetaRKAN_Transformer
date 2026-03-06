@@ -9,6 +9,36 @@ from utils import build_config_checkpoint, build_model_for_layer_type
 import torch
 import torch.nn.functional as F
 from huggingface_hub import snapshot_download
+import numpy as np
+from transformers import TrainerCallback
+
+class PerplexityCallback(TrainerCallback):
+    """
+    Automatically computes and logs perplexity from eval_loss 
+    every time evaluation is run.
+    """
+    def on_log(self, args, state, control, logs=None, **kwargs):
+        if logs is not None:
+            # 1. Handle Evaluation Perplexity
+            # At this point, the Trainer has already prefixed the key with "eval_"
+            if "eval_loss" in logs:
+                try:
+                    logs["eval_perplexity"] = np.exp(logs["eval_loss"]).item()
+                except (OverflowError, RuntimeWarning):
+                    logs["eval_perplexity"] = float('inf')
+
+            # 2. Handle Training Perplexity
+            if "loss" in logs:
+                try:
+                    logs["train_perplexity"] = np.exp(logs["loss"]).item()
+                except (OverflowError, RuntimeWarning):
+                    logs["train_perplexity"] = float('inf')
+
+    def on_evaluate(self, args, state, control, metrics, **kwargs):
+        # The key "eval_loss" is standard in HF Trainer metrics
+        if "eval_loss" in metrics:
+            # Perplexity = e^(Loss)
+            metrics["eval_perplexity"] = np.exp(metrics["eval_loss"]).item()
 
 
 class TrainerWrapper:
@@ -170,7 +200,7 @@ class TrainerWrapper:
     
     def load_dataset(self, args):
         train_dataset = load_dataset(args.train_set, args.train_subset, split="train[:10000]")
-        validation_dataset = load_dataset(args.train_set, args.train_subset, split="validation[:100]")
+        validation_dataset = load_dataset(args.train_set, args.train_subset, split="validation")
         test_dataset = load_dataset(args.train_set, args.train_subset, split="test")
         if 'gpt' in args.model_name:
             tokenizer = GPT2Tokenizer.from_pretrained("gpt2")
@@ -197,55 +227,41 @@ class TrainerWrapper:
 
     
     def initialize_trainer(self, args):
-        def compute_metrics(eval_pred):
-            logits, labels = eval_pred.predictions, eval_pred.label_ids
-
-            # HF models sometimes return a tuple for predictions (e.g., including hidden states)
+        def preprocess_logits_for_metrics(logits, labels):
+            """
+            Runs on each batch. Reduces [Batch, Seq, Vocab] -> [Batch, Seq].
+            This prevents the 'slowdown' by not storing the full vocab distribution.
+            """
             if isinstance(logits, tuple):
+                # Many HF models return (logits, past_key_values, ...)
                 logits = logits[0]
-
-            # 1. Convert to PyTorch tensors unconditionally and ensure correct dtypes
-            logits = torch.tensor(logits, dtype=torch.float32)
-            labels = torch.tensor(labels, dtype=torch.long)
-
-            # 2. Shift for normal (Causal) Language Modeling
-            if not args.mlm:
-                # Logits shape: (batch_size, seq_len, vocab_size)
-                # Labels shape: (batch_size, seq_len)
-                # We shift so that logits at step t predict the label at step t+1
-                logits = logits[:, :-1, :].contiguous()
-                labels = labels[:, 1:].contiguous()
-
-            # 3. Mask out tokens where label_id is -100 (padding/ignored tokens)
-            mask = labels != -100
-            masked_labels = labels[mask]
             
-            # Applying the mask to logits flattens the batch and seq dimensions
-            # Resulting shape: (num_valid_tokens, vocab_size)
-            masked_logits = logits[mask]
+            # We only need the argmax for Accuracy
+            return logits.argmax(dim=-1)
 
-            if masked_labels.numel() == 0:
-                # If all labels are masked, return default values to avoid NaN
-                return {
-                    "accuracy": 0.0,
-                    "perplexity": float('inf')
-                }
+        def compute_metrics(eval_pred):
+            """
+            eval_pred.predictions now contains only the argmaxed IDs.
+            """
+            predictions, labels = eval_pred.predictions, eval_pred.label_ids
 
-            # 4. Compute metrics
-            # F.cross_entropy expects (N, C) for logits and (N,) for labels
-            loss = F.cross_entropy(masked_logits, masked_labels, reduction='mean')
-            perplexity = torch.exp(loss)
+            # 1. Shift for Causal LM (align prediction t with label t+1)
+            if not args.mlm:
+                predictions = predictions[:, :-1]
+                labels = labels[:, 1:]
 
-            with torch.no_grad():
-                # Argmax over the vocab dimension (dim=1)
-                predictions = torch.argmax(masked_logits, dim=1)
-                correct = (predictions == masked_labels).float()
-                accuracy = correct.mean()
+            # 2. Mask out padding (-100)
+            mask = labels != -100
+            
+            if not np.any(mask):
+                return {"accuracy": 0.0}
 
-            # Convert tensors to Python floats for logging compatibility
+            # 3. Calculate Accuracy
+            # Note: 'predictions' and 'labels' are now numpy arrays here
+            accuracy = (predictions[mask] == labels[mask]).mean()
+
             return {
-                "accuracy": accuracy.item(),
-                "perplexity": perplexity.item()
+                "accuracy": accuracy.item()
             }
 
         # Define training arguments
@@ -266,7 +282,7 @@ class TrainerWrapper:
             lr_scheduler_type=args.lr_scheduler,
             warmup_steps=args.warmup_steps,
             logging_strategy=args.logging_strategy,
-            eval_accumulation_steps=1,
+            eval_accumulation_steps=8,
             logging_first_step=True,  # Log the first step
             eval_on_start=args.eval_on_start,
             metric_for_best_model="loss",
@@ -283,6 +299,8 @@ class TrainerWrapper:
             tokenizer=self.tokenizer,
             data_collator=self.datacollator,
             compute_metrics=compute_metrics,
+            preprocess_logits_for_metrics=preprocess_logits_for_metrics,
+            callbacks=[PerplexityCallback()]
         )
 
     def check_metalearner_params(self):
