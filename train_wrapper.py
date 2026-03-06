@@ -20,6 +20,7 @@ class TrainerWrapper:
 
     @classmethod
     def add_arguments(self, parser):
+        #Loading hyperparameters
         parser.add_argument("--model_name", type=str, default="facebook/nllb-200-distilled-600M", help="Model name")
         parser.add_argument("--meta_learner_path", type=str, default=None, help="The path to the pretrained meta-learners")
         parser.add_argument("--swap_from_path", type=str, default=None)
@@ -29,12 +30,12 @@ class TrainerWrapper:
         parser.add_argument("--layer_type", type=str, default="mlp", choices=["mlp", "kan"])
         parser.add_argument("--run_name", type=str, default="None")
         
+        #dataset/training hyperparameters
         parser.add_argument("--learning_rate", type=float, default=5e-5, help="Learning rate")
         parser.add_argument("--per_device_train_batch_size", type=int, default=1, help="Batch size")
         parser.add_argument("--per_device_eval_batch_size", type=int, default=1, help="Evaluation batch size")
         parser.add_argument("--max_seq_length", type=int, default=512)
         parser.add_argument("--weight_decay", type=float, default=0.01, help="Weight decay")
-
         parser.add_argument("--max_grad_norm", type=float, default=1.)
         parser.add_argument("--num_train_epochs", type=int, default=3, help="Number of training epochs")
         parser.add_argument("--logging_steps", type=int, default=10, help="Logging steps")
@@ -45,9 +46,12 @@ class TrainerWrapper:
         parser.add_argument("--max_steps", type=int, default=-1, help="Maximum number of steps")
         parser.add_argument("--warmup_steps", type=int, default=0, help="Warmup steps")
         parser.add_argument("--logging_strategy", type=str, default="epoch", help="Loggingn strategy")
-        parser.add_argument("--metric_for_best_model", type=str, default="loss", help="Metric for best model")
+        parser.add_argument("--lr_scheduler", type=str, default="linear", help="lr scheduler")
+        parser.add_argument("--optimizer", type=str, default="adamw_torch", help="optimizer")
         parser.add_argument("--eval_on_start", action="store_true")
 
+
+        #dataset hyperparameters
         parser.add_argument("--train_set", type=str, default="iwslt2017", help="Training dataset")
         parser.add_argument("--train_subset", type=str, default="iwslt2017-en-de", help="Validation dataset")
         parser.add_argument("--eval_set", type=str, default="iwslt2017", help="Evaluation dataset")
@@ -56,18 +60,17 @@ class TrainerWrapper:
 
         parser.add_argument("--seed", type=int, default=1)
         parser.add_argument("--plot_attention", action="store_true")
+
+        #Model hyper parameters
         parser.add_argument("--custom_module", type=str, default="")
         parser.add_argument("--modules_to_include", nargs='+', default=[])
         parser.add_argument("--modules_to_freeze", nargs='+', default=[])
-
         parser.add_argument("--numerator_degree", type=int, default=4)
         parser.add_argument("--denominator_degree", type=int, default=3)
-
         parser.add_argument("--insert_different_weights", action="store_true")
         parser.add_argument("--bias", action="store_true")
         parser.add_argument("--v_proj", action="store_true")
         parser.add_argument("--hidden_dim", type=int, default=32)
-        
         parser.add_argument("--use_pretrained", action="store_true")
         parser.add_argument("--n_layer", type=int, default=12)
         parser.add_argument("--n_embd", type=int, default=768)
@@ -259,15 +262,15 @@ class TrainerWrapper:
             save_strategy=args.save_strategy,
             save_steps=args.save_steps,
             max_steps=args.max_steps,
+            optim=args.optimizer,
+            lr_scheduler_type=args.lr_scheduler,
             warmup_steps=args.warmup_steps,
             logging_strategy=args.logging_strategy,
             eval_accumulation_steps=1,
-            metric_for_best_model=args.metric_for_best_model,
             logging_first_step=True,  # Log the first step
-            log_level="info",  # Set the logging level
-            log_level_replica="info",  # Set the logging level for replicas
             eval_on_start=args.eval_on_start,
-            report_to=["none"],
+            metric_for_best_model="loss",
+            report_to=["wandb"],
             run_name=args.run_name
         )
 
