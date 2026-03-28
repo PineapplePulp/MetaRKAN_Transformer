@@ -2,80 +2,11 @@ from torch.nn import functional as F
 import torch
 import torch.nn as nn
 import math
-from .kernels.rational_func_m4_n3_flash import RationalTriton_m4_n3
 from transformers.modeling_layers import GradientCheckpointingLayer
-from transformers.models.gpt2.modeling_gpt2 import GPT2Model, GPT2Block, GPT2MLP, GPT2LMHeadModel, GPT2PreTrainedModel, GPT2Attention
+from transformers.models.gpt2.modeling_gpt2 import GPT2Model, GPT2Block, GPT2MLP, GPT2LMHeadModel, GPT2PreTrainedModel, GPT2Attention, GPT2ForSequenceClassification
 from transformers.activations import ACT2FN
-from .meta_learner import MetaLearner
+from models.layers import MetaRationalLinearDense
 import os
-
-class MetaRationalLinearDense(torch.nn.Module):
-    def __init__(
-            self,
-            out_features,
-            in_features,
-            m=4,
-            n=3,
-            d=32,
-            bias=True,
-            gate_coeff=0.1
-    ):
-        super(MetaRationalLinearDense, self).__init__()
-        self.in_features = in_features
-        self.out_features = out_features
-
-        self.params = self.in_features * self.out_features
-
-        self.meta_learner = MetaLearner(gate_coeff=gate_coeff)
-        self.z = torch.nn.Parameter(
-            torch.empty(in_features*out_features, 1)
-        )
-
-        self.is_bias = bias
-        if self.is_bias:
-            self.bias = torch.nn.Parameter(
-                torch.zeros(self.out_features)
-            )
-        
-        # self.indices = torch.arange(self.params).view(self.out_features, self.in_features)
-        self.register_buffer("indices", torch.arange(self.params).view(self.out_features, self.in_features), persistent=False)
-        self.custom_xavier_normal(self.z, self.in_features, self.out_features, gain=0.5) # changed to initialize all of z
-
-        self.n = n
-        self.m = m
-        self.d = d
-        if m == 4 and n == 3:
-            self.rational = RationalTriton_m4_n3.apply
-        elif m == 3 and n == 2:
-            self.rational = RationalTriton_m3_n2.apply
-        elif m == 2 and n == 0:
-            self.rational = RationalTriton_m2.apply
-        else:
-            raise NotImplementedError
-
-    def custom_xavier_normal(self, tensor, fan_in, fan_out, gain=1):
-        std = gain*math.sqrt(2.0 / (fan_in + fan_out))
-        with torch.no_grad():
-            return tensor.normal_(0, std)
-        
-    def custom_xavier_uniform(self, tensor, fan_in, fan_out, gain=1):
-        a = gain*math.sqrt(6.0 / (fan_in + fan_out))
-        with torch.no_grad():
-            return tensor.uniform_(-a, a)
-    
-    def forward(self, x):
-        coefficients = self.meta_learner(self.z)
-        if self.n > 0:
-            x = self.rational(
-                x, coefficients[:,0:self.m][self.indices].contiguous(),
-                coefficients[:,self.m:self.m+self.n][self.indices].contiguous()
-            )
-        else:
-            x = self.rational(x, coefficients[self.indices].contiguous())
-        if self.is_bias:
-            x = x + self.bias
-
-        return x
 
 
 class GPT2MetaRKAN(GPT2MLP):
@@ -127,7 +58,19 @@ class GPT2ModelWithMetaRKAN(GPT2Model):
         self.post_init()
 
 
+
+class GPT2ForSequenceClassificationWithMetaRKAN(GPT2ForSequenceClassification):
+    def __init__(self, config):
+        super().__init__(config)
+        self.num_labels = config.num_labels
+        self.transformer = GPT2ModelWithMetaRKAN(config)
+        self.score = nn.Linear(config.n_embd, self.num_labels, bias=False)
+
+        # Initialize weights and apply final processing
+        self.post_init()
+        
 class GPT2LMHeadModelWithMetaRKAN(GPT2LMHeadModel):
+    _tied_weights_keys = {"lm_head.weight": "transformer.wte.weight"}
     def __init__(self, config):
         super().__init__(config)
         self.transformer = GPT2ModelWithMetaRKAN(config)
@@ -141,32 +84,21 @@ class GPT2LMHeadModelWithMetaRKAN(GPT2LMHeadModel):
         self.post_init()
 
 
-def swap_meta_state_dict(state_dict, new_model_state_dict, args):
+def swap_gpt2_meta_state_dict(state_dict, new_model_state_dict, args):
     for key in state_dict.keys():
-        if key.replace('transformer.', '') in new_model_state_dict.keys():
-            new_model_state_dict[key.replace('transformer.', '')] = state_dict[key]
+        if key in new_model_state_dict.keys():
+            new_model_state_dict[key] = state_dict[key]
             continue
 
         for module in args.modules_to_include:
             if module in key or 'all' in args.modules_to_include:
                 if 'weight' in key:
                     key = key.replace('.weight', '')
-                    new_model_state_dict[key.replace('transformer.', '') + '.z'] = state_dict[key + '.weight'].transpose(0,1).flatten().contiguous()[:, None]
-                    if args.meta_learner_path == None:
-                        new_model_key = key + '.meta_learner.layers.0.weight'
-                        new_weight = torch.zeros_like(new_model_state_dict[new_model_key.replace('transformer.', '')])
-                        torch.nn.init.xavier_normal_(new_weight, gain=1)
-                        new_weight[0] = abs(new_weight[0])
-                        new_weight[1] = -abs(new_weight[1])
-                        new_model_state_dict[new_model_key.replace('transformer.', '')] = new_weight
-                        new_model_key = key + '.meta_learner.layers.2.weight'
-                        new_model_state_dict[new_model_key.replace('transformer.', '')] = torch.zeros_like(new_model_state_dict[new_model_key.replace('transformer.', '')])
-                        new_model_state_dict[new_model_key.replace('transformer.', '')][1][0] = 1/abs(new_weight[0])
-                        new_model_state_dict[new_model_key.replace('transformer.', '')][1][1] = -1/abs(new_weight[1])
+                    new_model_state_dict[key + '.z'] = state_dict[key + '.weight'].transpose(0,1).flatten().contiguous()[:, None]
     return new_model_state_dict
 
 
-def load_meta_learners(model, args):
+def load_gpt2_meta_learners(model, args):
     if args.meta_learner_path is None:
         print("Not loading meta_learners", flush=True)
     elif os.path.isdir(args.meta_learner_path):

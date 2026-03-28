@@ -4,12 +4,14 @@ import torch.optim as optim
 import argparse
 import sys
 import os
-from transformers import GPT2LMHeadModel
+from transformers import GPT2LMHeadModel, RobertaForMaskedLM
 from random import sample
 from models.meta_learner import MetaLearner
 import safetensors.torch
 from models.gpt2_rMetaKAN import GPT2LMHeadModelWithMetaRKAN
-from models.gpt2_rRational import GPT2LMHeadModelWithReducedRat
+from models.roberta_rMetaKAN import RobertaMetaRKANForMaskedLM
+from huggingface_hub import snapshot_download
+from pathlib import Path
 
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 sys.path.append(os.path.dirname(SCRIPT_DIR))
@@ -20,18 +22,20 @@ torch.set_printoptions(precision=10)
 print("Printing arguments", flush=True)
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--save_path", type=str, default="")
-parser.add_argument("--gate_coeff", type=float, default=None)
 subparsers = parser.add_subparsers(help="subcommand help")
 parser_manual = subparsers.add_parser("manual", help="Sets meta-learners to be the identity function on output[1], zero otherwise")
 parser_train = subparsers.add_parser("train", help="Trains the meta-learner to be the identity function  on output[1], zero otherwise, using GPT2 weights to build a training set")
 
 # training args
+parser.add_argument("--save_path", type=str, default="")
+parser.add_argument("--gate_coeff", type=float, default=None)
+parser.add_argument("--snapshot_download", action="store_true")
 parser_train.add_argument("--batch_size", type=int, default=128)
 parser_train.add_argument("--dataset_size", type=int, default=4096)
 parser_train.add_argument("--epochs", type=int, default=32)
 parser_train.add_argument("--source_path", type=str, default=None) # If default,, use GPT2LMHeadModel.from_pretrained('gpt')
-parser_train.add_argument("--layer_type", type=str, default="reduced")
+parser_train.add_argument("--layer_type", type=str, default="mlp")
+parser_train.add_argument("--model_name", type=str, default="gpt2")
 
 args = parser.parse_args(sys.argv[1:])
 
@@ -39,24 +43,45 @@ device = "cuda" if torch.cuda.is_available() else "cpu"
 
 source_model, source_weights = None, {}
 mode = 1 if hasattr(args, "epochs") else 0 # 1 for training, 0 for manual
+if args.snapshot_download:
+    snapshot_download(
+        repo_id=args.model_name, 
+        local_dir=args.source_path,
+        local_dir_use_symlinks=False  # Set to False to get real files, not links
+    )
+Path(args.save_path).mkdir(parents=True, exist_ok=True)
+
 if mode == 1:
     source_model = None
-    if args.source_path is None:
-        source_model = GPT2LMHeadModel.from_pretrained('gpt2')
-    else:
+    if 'gpt' in args.model_name:
         if args.layer_type == "kan":
             source_model = GPT2LMHeadModelWithMetaRKAN.from_pretrained(args.source_path) 
-        elif args.layer_type == "reduced":
-            source_model = GPT2LMHeadModelWithReducedRat.from_pretrained(args.source_path)
         elif args.layer_type == "mlp":
             source_model = GPT2LMHeadModel.from_pretrained(args.source_path)
         else:
             raise Exception("Error: argument layer_type has unrecognized input")
-    print("Weights from GPT2 that were loaded:", flush=True)
-    for n, p in source_model.named_parameters():
-        if n.find("mlp.c_fc.weight") != -1 or n.find("mlp.c_proj.weight") != -1:
-            source_weights[n] = p.flatten()
-            print(n, flush=True)
+            
+        print("Weights from GPT2 that were loaded:", flush=True)
+        for n, p in source_model.named_parameters():
+            if n.find("mlp.c_fc.weight") != -1 or n.find("mlp.c_proj.weight") != -1:
+                source_weights[n] = p.flatten()
+                print(n, flush=True)
+    elif 'bert' in args.model_name:
+        if args.layer_type == "kan":
+            source_model = RobertaMetaRKANForMaskedLM.from_pretrained(args.source_path) 
+        elif args.layer_type == "mlp":
+            source_model = RobertaForMaskedLM.from_pretrained(args.source_path)
+        else:
+            raise Exception("Error: argument layer_type has unrecognized input")
+            
+        print("Weights from GPT2 that were loaded:", flush=True)
+        for n, p in source_model.named_parameters():
+            print(n)
+            if 'attention' not in n and (n.find("intermediate.dense.weight") != -1 or n.find("output.dense.weight") != -1):
+                source_weights[n] = p.flatten()
+                print(n, flush=True)
+    else:
+        raise NotImplementedError
     
     i = 1
     for key in source_weights.keys():
