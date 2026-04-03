@@ -56,36 +56,39 @@ def hermite_bwd_func_kernel(
     coeffs: torch.Tensor,   # [num_edges, num_coeffs]
     scale: torch.Tensor,    # [num_edges, 1]
 ) -> torch.Tensor:
-    b, ins = z.shape
+    b, ins = x.shape
     edges, num_coeffs = coeffs.shape
     outs = edges // ins
     order = num_coeffs - 1
-    grad_x = torch.empty_like(x)
-    grad_s = torch.empty_like(scale)
-    grad_t = torch.empty_like(scale)
-    grad_c = torch.empty_like(coeffs)
+
+    grad_x = torch.zeros_like(x)
+    grad_s = torch.zeros_like(scale)
+    grad_t = torch.zeros_like(scale)
+    grad_c = torch.zeros_like(coeffs)
 
     for batch_tile in hl.tile(b):
         for out_idx in range(outs):
             gout_tile = grad_out[batch_tile, out_idx]
+
             for in_idx in range(ins):
                 edge_idx = out_idx*ins + in_idx
-                z_val = z[batch_tile, in_idx]
+                z_val = z[batch_tile, edge_idx]
                 x_val = x[batch_tile, in_idx]
 
                 h0 = torch.ones_like(z_val)
                 dphi = torch.zeros_like(z_val)
+
                 grad_c[edge_idx, 0] += torch.sum(gout_tile*h0)
-                
+
                 if order >= 1:
                     h1 = z_val
-                    dphi = dphi + coeffs[edge_idx, 1]*h1
+                    dphi = dphi + coeffs[edge_idx, 1]*h0
                     grad_c[edge_idx, 1] += torch.sum(gout_tile*h1)
 
-                    hm2 = h0
-                    hm1 = h1
+                    hm2 = h0   # He_0
+                    hm1 = h1   # He_1
                     for k in range(2, order + 1):
-                        hk = z_val*hm1 - (k - 1)*hm2
+                        hk = z_val*hm1 - (k - 1)*hm2   # He_k
                         dphi += coeffs[edge_idx, k]*k*hm1
                         grad_c[edge_idx, k] += torch.sum(gout_tile*hk)
                         hm2 = hm1
@@ -95,7 +98,7 @@ def hermite_bwd_func_kernel(
                 grad_x[batch_tile, in_idx] += prod*scale[edge_idx, 0]
                 grad_t[edge_idx, 0] += torch.sum(prod)
                 grad_s[edge_idx, 0] += torch.sum(prod*x_val)
-                
+
     return grad_x, grad_t, grad_s, grad_c
 
 class HermiteHelion(torch.autograd.Function):
