@@ -5,23 +5,29 @@ import math
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.models.gpt2.modeling_gpt2 import GPT2Model, GPT2Block, GPT2MLP, GPT2LMHeadModel, GPT2PreTrainedModel, GPT2Attention, GPT2ForSequenceClassification
 from transformers.activations import ACT2FN
-from models.layers import MetaRationalLinearDense
+from models.layers import MetaRationalLinearDense, MetaHermiteLinearDense
 import os
 
 
 class GPT2MetaRKAN(GPT2MLP):
-    def __init__(self, intermediate_size, config):
+    def __init__(self, which, intermediate_size, config):
         super().__init__(intermediate_size, config)
         embed_dim = config.hidden_size
-        self.c_fc = MetaRationalLinearDense(intermediate_size, embed_dim, m=int(config.numerator_degree), n=int(config.denominator_degree), bias=config.bias, gate_coeff=config.gate_coeff)
-        self.c_proj = MetaRationalLinearDense(config.hidden_size, intermediate_size, m=int(config.numerator_degree), n=int(config.denominator_degree), bias=config.bias, gate_coeff=config.gate_coeff)
+        if which == "rational":
+            self.c_fc = MetaRationalLinearDense(intermediate_size, embed_dim, m=int(config.numerator_degree), n=int(config.denominator_degree), bias=config.bias, gate_coeff=config.gate_coeff)
+            self.c_proj = MetaRationalLinearDense(config.hidden_size, intermediate_size, m=int(config.numerator_degree), n=int(config.denominator_degree), bias=config.bias, gate_coeff=config.gate_coeff)
+        elif which == "hermite":
+            self.c_fc = MetaHermiteLinearDense(intermediate_size, embed_dim, bias=config.bias, gate_coeff=config.gate_coeff)
+            self.c_proj = MetaHermiteLinearDense(config.hidden_size, intermediate_size, bias=config.bias, gate_coeff=config.gate_coeff)
+        else:
+            raise Exception("Invalid kernel option")
         self.act = ACT2FN[config.activation_function]
         self.dropout = nn.Dropout(config.resid_pdrop)
 
 
 class GPT2BlockWithMetaRKAN(GPT2Block):
     def __init__(self, config, layer_idx=None):
-        super().__init__(config, layer_idx)
+        super().__init__(config, which, layer_idx)
         hidden_size = config.hidden_size
         inner_dim = config.n_inner if config.n_inner is not None else 4 * hidden_size
 
@@ -33,10 +39,10 @@ class GPT2BlockWithMetaRKAN(GPT2Block):
             self.crossattention = GPT2Attention(config=config, is_cross_attention=True, layer_idx=layer_idx)
             self.ln_cross_attn = nn.LayerNorm(hidden_size, eps=config.layer_norm_epsilon)
 
-        self.mlp = GPT2MetaRKAN(inner_dim, config)
+        self.mlp = GPT2MetaRKAN(which, inner_dim, config)
 
 class GPT2ModelWithMetaRKAN(GPT2Model):
-    def __init__(self, config):
+    def __init__(self, which, config):
         super().__init__(config)
 
         self.embed_dim = config.hidden_size
@@ -45,7 +51,7 @@ class GPT2ModelWithMetaRKAN(GPT2Model):
         self.wpe = nn.Embedding(config.max_position_embeddings, self.embed_dim)
 
         self.drop = nn.Dropout(config.embd_pdrop)
-        self.h = nn.ModuleList([GPT2BlockWithMetaRKAN(config, layer_idx=i) for i in range(config.num_hidden_layers)])
+        self.h = nn.ModuleList([GPT2BlockWithMetaRKAN(which, config, layer_idx=i) for i in range(config.num_hidden_layers)])
         self.ln_f = nn.LayerNorm(self.embed_dim, eps=config.layer_norm_epsilon)
 
         # Model parallel
@@ -60,10 +66,10 @@ class GPT2ModelWithMetaRKAN(GPT2Model):
 
 
 class GPT2ForSequenceClassificationWithMetaRKAN(GPT2ForSequenceClassification):
-    def __init__(self, config):
+    def __init__(self, which, config):
         super().__init__(config)
         self.num_labels = config.num_labels
-        self.transformer = GPT2ModelWithMetaRKAN(config)
+        self.transformer = GPT2ModelWithMetaRKAN(which, config)
         self.score = nn.Linear(config.n_embd, self.num_labels, bias=False)
 
         # Initialize weights and apply final processing
@@ -71,9 +77,9 @@ class GPT2ForSequenceClassificationWithMetaRKAN(GPT2ForSequenceClassification):
         
 class GPT2LMHeadModelWithMetaRKAN(GPT2LMHeadModel):
     _tied_weights_keys = {"lm_head.weight": "transformer.wte.weight"}
-    def __init__(self, config):
+    def __init__(self, which, config):
         super().__init__(config)
-        self.transformer = GPT2ModelWithMetaRKAN(config)
+        self.transformer = GPT2ModelWithMetaRKAN(which, config)
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
 
         # Model parallel

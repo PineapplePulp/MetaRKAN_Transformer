@@ -1,5 +1,4 @@
-
-from models.layers import MetaRationalLinearDense
+from models.layers import MetaRationalLinearDense, MetaHermiteLinearDense
 from transformers.models.roberta.modeling_roberta import RobertaIntermediate, RobertaOutput, RobertaLayer, RobertaEncoder, RobertaModel, RobertaForMaskedLM, RobertaForSequenceClassification
 import torch.nn as nn
 from .meta_learner import MetaLearner
@@ -7,39 +6,49 @@ import os
 import torch
 
 class RobertaMetaRKANIntermediate(RobertaIntermediate):
-    def __init__(self, config):
+    def __init__(self, which, config):
         super().__init__(config)
-        self.dense = MetaRationalLinearDense(config.intermediate_size, config.hidden_size, m=int(config.numerator_degree), n=int(config.denominator_degree), bias=config.bias, gate_coeff=config.gate_coeff)
+        if which == "hermite":
+            self.dense = MetaHermiteLinearDense(config.intermediate_size, config.hidden_size, bias=config.bias, gate_coeff=config.gate_coeff)
+        elif which == "rational":
+            self.dense = MetaRationalLinearDense(config.intermediate_size, config.hidden_size, m=int(config.numerator_degree), n=int(config.denominator_degree), bias=config.bias, gate_coeff=config.gate_coeff)
+        else:
+            raise Exception("Invalid kernel option")
 
 
 class RobertaMetaRKANOutput(RobertaOutput):
-    def __init__(self, config):
+    def __init__(self, which, config):
         super().__init__(config)
-        self.dense = MetaRationalLinearDense(config.hidden_size, config.intermediate_size, m=int(config.numerator_degree), n=int(config.denominator_degree), bias=config.bias, gate_coeff=config.gate_coeff)
+        if which == "hermite":
+            self.dense = MetaHermiteLinearDense(config.hidden_size, config.intermediate_size, bias=config.bias, gate_coeff=config.gate_coeff)
+        elif which == "rational":
+            self.dense = MetaRationalLinearDense(config.hidden_size, config.intermediate_size, m=int(config.numerator_degree), n=int(config.denominator_degree), bias=config.bias, gate_coeff=config.gate_coeff)
+        else:
+            raise Exception("Invalid kernel option")
 
 
 class RobertaMetaRKANLayer(RobertaLayer):
-    def __init__(self, config, layer_idx=None):
+    def __init__(self, which, config, layer_idx=None):
         super().__init__(config, layer_idx=layer_idx)
-        self.intermediate = RobertaMetaRKANIntermediate(config)
-        self.output = RobertaMetaRKANOutput(config)
+        self.intermediate = RobertaMetaRKANIntermediate(which, config)
+        self.output = RobertaMetaRKANOutput(which, config)
     
 class RobertaMetaRKANEncoder(RobertaEncoder):
-    def __init__(self, config):
+    def __init__(self, which, config):
         super().__init__(config)
-        self.layer = nn.ModuleList([RobertaMetaRKANLayer(config, layer_idx=i) for i in range(config.num_hidden_layers)])
+        self.layer = nn.ModuleList([RobertaMetaRKANLayer(which, config, layer_idx=i) for i in range(config.num_hidden_layers)])
 
 
 class RobertaMetaRKANModel(RobertaModel):
     _no_split_modules = ["RobertaEmbeddings", "RobertaMetaRKANLayer"]
 
-    def __init__(self, config, add_pooling_layer=True):
+    def __init__(self, which, config, add_pooling_layer=True):
         r"""
         add_pooling_layer (bool, *optional*, defaults to `True`):
             Whether to add a pooling layer
         """
         super().__init__(config)
-        self.encoder = RobertaMetaRKANEncoder(config)
+        self.encoder = RobertaMetaRKANEncoder(which, config)
 
         # Initialize weights and apply final processing
         self.post_init()
@@ -47,10 +56,10 @@ class RobertaMetaRKANModel(RobertaModel):
     
 class RobertaMetaRKANForSequenceClassification(RobertaForSequenceClassification):
 
-    def __init__(self, config):
+    def __init__(self, which, config):
         super().__init__(config)
 
-        self.roberta = RobertaMetaRKANModel(config, add_pooling_layer=False)
+        self.roberta = RobertaMetaRKANModel(which, config, add_pooling_layer=False)
 
         # Initialize weights and apply final processing
         self.post_init()
@@ -62,7 +71,7 @@ class RobertaMetaRKANForMaskedLM(RobertaForMaskedLM):
         "lm_head.decoder.bias": "lm_head.bias",
     }
 
-    def __init__(self, config):
+    def __init__(self, which, config):
         super().__init__(config)
 
         self.roberta = RobertaMetaRKANModel(config, add_pooling_layer=False)

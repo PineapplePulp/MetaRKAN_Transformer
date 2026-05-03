@@ -65,7 +65,7 @@ def build_model_for_layer_type(config, args, model_class, metalearner_load_func)
         config.denominator_degree = args.denominator_degree
         config.gate_coeff = args.gate_coeff
         config.bias = args.bias
-        model = model_class(config)
+        model = model_class(args.kernel, config)
         metalearner_load_func(model, args)
     else:
         model = model_class(config)

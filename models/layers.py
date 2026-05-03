@@ -1,5 +1,6 @@
 import torch
 from models.kernels.rational_func_m4_n3_flash import RationalTriton_m4_n3
+from models.kernels.hermite_kernel_helion import HermiteHelion
 from .meta_learner import MetaLearner
 import math
  
@@ -12,7 +13,8 @@ class MetaRationalLinearDense(torch.nn.Module):
             n=3,
             d=32,
             bias=True,
-            gate_coeff=0.1
+            gate_coeff=0.1,
+            config=None
     ):
         super(MetaRationalLinearDense, self).__init__()
         self.in_features = in_features
@@ -117,9 +119,16 @@ class MetaHermiteLinearDense(torch.nn.Module):
     
     def forward(self, x):
         coefficients = self.meta_learner(self.z)
-        x = self.hermite(x, coefficients.contiguous(), self.scale, self.shift, self.order)
-
-        if self.is_bias:
-            x = x + self.bias
-
-        return x
+        if len(x.size()) == 3:
+            B, S, H = x.shape
+            x = self.hermite(x.reshape(B*S, H).contiguous(), coefficients.contiguous(), self.scale, self.shift, self.order)
+            
+            if self.is_bias:
+                x = x + self.bias
+            return x.reshape(B, S, self.out_features)
+        else:
+            x = self.hermite(x.contiguous(), coefficients.contiguous(), self.scale, self.shift, self.order)
+            
+            if self.is_bias:
+                x = x + self.bias
+            return x

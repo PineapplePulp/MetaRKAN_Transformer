@@ -11,6 +11,78 @@ from transformers import DataCollatorWithPadding, EvalPrediction
 import evaluate
 import datasets
 from huggingface_hub import snapshot_download
+from transformers import TrainerCallback
+
+
+class StepTimingCallback(TrainerCallback):
+    def __init__(self, warmup_steps=10, print_every=10):
+        self.warmup_steps = warmup_steps
+        self.print_every = print_every
+        self.step_times = []
+
+        self.start_time = None
+        self.measure_this_step = False
+
+    def on_step_begin(self, args, state, control, **kwargs):
+        # Decide once, here, whether this step should be timed.
+        self.measure_this_step = state.global_step >= self.warmup_steps
+
+        if self.measure_this_step:
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            self.start_time = time.perf_counter()
+        else:
+            self.start_time = None
+
+    def on_step_end(self, args, state, control, **kwargs):
+        if not self.measure_this_step or self.start_time is None:
+            return
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+
+        elapsed = time.perf_counter() - self.start_time
+        self.step_times.append(elapsed)
+
+        # Print every N measured steps
+        if len(self.step_times) % self.print_every == 0:
+            avg_step_time = sum(self.step_times[-self.print_every:]) / self.print_every
+
+            # This is per-process batch size times visible GPUs.
+            # For single-GPU training this is usually fine.
+            bs = args.per_device_train_batch_size * max(1, args.n_gpu)
+            samples_per_sec = bs / avg_step_time
+
+            print(
+                f"\n=== Timing Summary @ global_step={state.global_step} ===",
+                flush=True
+            )
+            print(
+                f"Avg step time over last {self.print_every} measured steps: "
+                f"{avg_step_time:.4f} sec",
+                flush=True
+            )
+            print(
+                f"Samples/sec: {samples_per_sec:.2f}",
+                flush=True
+            )
+
+
+class GradientDebugCallback(TrainerCallback):
+    def on_step_end(self, args, state, control, model=None, **kwargs):
+        if state.global_step > 3:  # only check first few steps
+            return
+        
+        print(f"\n--- Step {state.global_step} ---")
+        for name, param in model.named_parameters():
+            if param.grad is None:
+                print(f"{name}: NO GRADIENT")
+            elif torch.isnan(param.grad).any():
+                print(f"{name}: NaN GRADIENT ⚠️")
+            elif param.grad.norm() == 0:
+                print(f"{name}: ZERO GRADIENT")
+            else:
+                print(f"{name}: {param.grad.norm():.6f}")
 
 
 class FineTuneWrapper:
@@ -77,6 +149,7 @@ class FineTuneWrapper:
         parser.add_argument("--n_inner", type=int, default=4*768)
         parser.add_argument("--gate_coeff", type=float, default=None)
         parser.add_argument("--mlm", action="store_true")
+        parser.add_argument("--kernel", choices=["rational", "hermite"], default="hermite")
         
 
     def build_config_and_checkpoint(self, args):
@@ -255,6 +328,7 @@ class FineTuneWrapper:
             tokenizer=self.tokenizer,
             data_collator=self.datacollator,
             compute_metrics=compute_metrics,
+            callbacks=[StepTimingCallback(warmup_steps=10, print_every=10), GradientDebugCallback()]
         )
 
     def train(self):
